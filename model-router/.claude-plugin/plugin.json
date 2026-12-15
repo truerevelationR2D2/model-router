@@ -1,7 +1,9 @@
 {
   "name": "model-router",
-  "version": "0.4.1",
-  "author": { "name": "rcarter" },
+  "version": "0.5.0",
+  "author": {
+    "name": "rcarter"
+  },
   "license": "MIT",
   "types": "./types/index.d.ts",
   "description": "Routes each turn and subagent to Haiku, Sonnet, Opus or Fable by what the prompt needs; Fable only on plans that include it and under usage ceilings.",
@@ -10,7 +12,16 @@
       "type": "string",
       "title": "Subscription plan",
       "description": "auto reads it from Claude Code's global config; set it by hand if detection is wrong.",
-      "options": ["auto", "pro", "max5x", "max20x", "ultra", "team-premium", "team-standard", "api"],
+      "options": [
+        "auto",
+        "pro",
+        "max5x",
+        "max20x",
+        "ultra",
+        "team-premium",
+        "team-standard",
+        "api"
+      ],
       "default": "auto"
     },
     "fableWeeklyCeiling": {
@@ -48,6 +59,31 @@
       "title": "Prompts before moving to a cheaper model",
       "description": "Lower-tier prompts in a row needed before the main session drops a tier.",
       "default": 2
+    },
+    "maxTier": {
+      "type": "string",
+      "title": "Strongest model allowed",
+      "description": "No turn or new subagent runs above this model. none leaves it open; anything below fable keeps Fable off.",
+      "options": [
+        "none",
+        "haiku",
+        "sonnet",
+        "opus",
+        "fable"
+      ],
+      "default": "none"
+    },
+    "minTier": {
+      "type": "string",
+      "title": "Weakest model allowed",
+      "description": "No turn or new subagent runs below this model. If it is above the strongest model allowed, the strongest wins.",
+      "options": [
+        "none",
+        "haiku",
+        "sonnet",
+        "opus"
+      ],
+      "default": "none"
     }
   }
 }

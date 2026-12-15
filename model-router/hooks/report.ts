@@ -2,10 +2,13 @@
 // what the main-session turns cost on the models they ran on, and what the
 // same tokens would have cost on the model the session started each turn on.
 
+import { missCost, UNKNOWN_CAUSE } from './misses'
 import { costOf, familyOf } from './prices'
 import type { Tokens } from './prices'
 
 type ModelRow = { turns: number; cost: number }
+
+type MissRow = { count: number; cost: number }
 
 export type Summary = {
   files: number
@@ -29,7 +32,14 @@ export type Summary = {
   steadyWrite: number
   // "asked -> ran on": subagents the router moved, with how many.
   moves: Record<string, number>
+  // Requests that wrote the conversation again: the router's own model moves,
+  // everything else, and each engine-named cause.
+  routerMisses: MissRow
+  otherMisses: MissRow
+  missCauses: Record<string, MissRow>
 }
+
+type MissEntry = { causes: string[]; cost: number; byRouter: boolean }
 
 // One line of a decision file, reduced to what the report counts.
 type Entry =
@@ -44,6 +54,7 @@ type Entry =
       change?: 'model' | 'effort'
       rewrite: number
       written: number
+      misses: MissEntry[]
     }
   | { kind: 'move'; key: string }
 
@@ -68,6 +79,9 @@ export const emptySummary = (): Summary => ({
   steadyTurns: 0,
   steadyWrite: 0,
   moves: {},
+  routerMisses: { count: 0, cost: 0 },
+  otherMisses: { count: 0, cost: 0 },
+  missCauses: {},
 })
 
 const count = (value: unknown): number =>
@@ -88,6 +102,36 @@ const bump = (record: Record<string, number>, key: string): Record<string, numbe
   ...record,
   [key]: (record[key] ?? 0) + 1,
 })
+
+const addMiss = (row: MissRow | undefined, cost: number): MissRow => ({
+  count: (row?.count ?? 0) + 1,
+  cost: (row?.cost ?? 0) + cost,
+})
+
+const strings = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item !== '') : []
+
+// The misses a usage line carries. One is the router's when the router moved
+// this turn to another model and the engine blames the model change (or
+// could not say).
+function missesOf(line: Record<string, unknown>, model: string): MissEntry[] {
+  if (!Array.isArray(line.misses)) return []
+  const routerMoved = line.routed === true && line.switched === true
+
+  return line.misses
+    .filter((raw): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null)
+    .map(raw => {
+      const causes = strings(raw.causes)
+      const named = causes.length > 0 ? causes : [UNKNOWN_CAUSE]
+      const blamesModel = named.includes('model_changed') || named.includes(UNKNOWN_CAUSE)
+
+      return {
+        causes: named,
+        cost: missCost({ model: text(raw.model) ?? model, written5m: count(raw.written5m), written1h: count(raw.written1h) }),
+        byRouter: routerMoved && blamesModel,
+      }
+    })
+}
 
 const changeOf = (line: Record<string, unknown>): 'model' | 'effort' | undefined => {
   if (line.switched === true) return 'model'
@@ -121,6 +165,7 @@ function entryOf(line: Record<string, unknown>): Entry | undefined {
       change,
       rewrite: change === 'model' && actual !== undefined && readOnly !== undefined ? actual - readOnly : 0,
       written,
+      misses: missesOf(line, model),
     }
   }
   const asked = text(line.asked)
@@ -156,6 +201,24 @@ function merge(summary: Summary, entry: Entry): Summary {
     effortOnlyWrite: summary.effortOnlyWrite + (entry.change === 'effort' ? entry.written : 0),
     steadyTurns: summary.steadyTurns + (entry.change === undefined ? 1 : 0),
     steadyWrite: summary.steadyWrite + (entry.change === undefined ? entry.written : 0),
+    ...entry.misses.reduce(mergeMiss, {
+      routerMisses: summary.routerMisses,
+      otherMisses: summary.otherMisses,
+      missCauses: summary.missCauses,
+    }),
+  }
+}
+
+type MissTotals = Pick<Summary, 'routerMisses' | 'otherMisses' | 'missCauses'>
+
+function mergeMiss(totals: MissTotals, miss: MissEntry): MissTotals {
+  return {
+    routerMisses: miss.byRouter ? addMiss(totals.routerMisses, miss.cost) : totals.routerMisses,
+    otherMisses: miss.byRouter ? totals.otherMisses : addMiss(totals.otherMisses, miss.cost),
+    missCauses: miss.causes.reduce(
+      (causes, cause) => ({ ...causes, [cause]: addMiss(causes[cause], miss.cost) }),
+      totals.missCauses,
+    ),
   }
 }
 
@@ -205,6 +268,17 @@ export function renderReport(summary: Summary, scope: string): string {
     `Cache: ${summary.switchedTurns} turn(s) began on another model; rewriting the conversation cost about ${money(summary.rewriteCost)} more than reading it, and is already in the cost above.`,
     `Cache written per turn: ${average(summary.effortOnlyWrite, summary.effortOnlyTurns)} tokens after an effort-only change (${summary.effortOnlyTurns} turns), ${average(summary.steadyWrite, summary.steadyTurns)} on turns that changed nothing (${summary.steadyTurns}).`,
   ]
+  const missCount = summary.routerMisses.count + summary.otherMisses.count
+  const missLines =
+    missCount === 0
+      ? ['Cache misses: none recorded. Requests that write the conversation again are counted from version 0.5.0.']
+      : [
+          `Cache misses: ${missCount} request(s) wrote the conversation again. From the router's model moves: ${summary.routerMisses.count} (about ${money(summary.routerMisses.cost)}); from anything else: ${summary.otherMisses.count} (about ${money(summary.otherMisses.cost)}).`,
+          `Miss causes as the engine names them: ${Object.entries(summary.missCauses)
+            .sort((a, b) => b[1].cost - a[1].cost)
+            .map(([cause, row]) => `${cause} ${row.count} (${money(row.cost)})`)
+            .join(', ')}`,
+        ]
   const moved = Object.keys(summary.moves).length > 0 ? [`Subagents moved: ${listOf(summary.moves)}`] : []
   const unpriced =
     summary.unpriced > 0
@@ -221,6 +295,7 @@ export function renderReport(summary: Summary, scope: string): string {
       .join('; ')}`,
     `Effort sent: ${listOf(summary.efforts)}`,
     ...cache,
+    ...missLines,
     ...moved,
     ...unpriced,
     'These are list-price estimates, not your bill; on a subscription nothing is billed per token.',

@@ -4,6 +4,7 @@
 // both land, and the log survives a hot reload.
 
 import type { EngineInterface } from 'claude-code'
+import type { Miss } from './misses'
 
 import type { ModelRouterDecision, ModelRouterLog } from '../types'
 
@@ -200,6 +201,8 @@ export type UsageLine = {
   cacheRead: number
   cacheWrite5m: number
   cacheWrite1h: number
+  // Requests in this turn that wrote the conversation again, with causes.
+  misses?: readonly Miss[]
 }
 
 export async function writeUsage($: EngineInterface, file: DecisionFile, usage: UsageLine): Promise<void> {

@@ -3,7 +3,7 @@
 // Opus, to one, with Fable kept to plans that include it and to critical work
 // under the usage ceilings.
 
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, TurnUsage } from 'claude-code'
 
 import type { ModelRouterDecision, ModelRouterLog, ModelRouterSession } from '../types'
 import { agentSpecs, ARCHITECT_TYPE } from './agents'
@@ -11,6 +11,8 @@ import { cacheGuard, DEFAULT_RECENT } from './cache'
 import type { Recent } from './cache'
 import { familyOf } from './prices'
 import { runChecks, renderChecks } from './doctor'
+import { missOf } from './misses'
+import type { Miss } from './misses'
 import { asksForDeepThought, effortFor } from './effort'
 import {
   emptyLog,
@@ -33,8 +35,11 @@ import {
   modelFor,
   settle,
   TIERS,
+  capsBelowFable,
+  clampModel,
+  isLevel,
 } from './policy'
-import type { Budget, FableGate, FableLimits, PlanInfo, RouterState, Tier } from './policy'
+import type { Bounds, Budget, FableGate, FableLimits, PlanInfo, RouterState, Tier } from './policy'
 import { newestFiles, renderReport, summarize } from './report'
 
 // A decision waiting for its turn. `queued` is a prompt typed over a running
@@ -74,6 +79,8 @@ type Router = {
   turnBaseline?: string
   turnEffort?: string
   turnKeepEffort: boolean
+  // Cache misses seen on this turn's requests, written with its usage line.
+  turnMisses: Miss[]
   // The model the prompt cache is on (the last main request's), what the last
   // finished turn ran on and with, and what a turn typically adds.
   cacheModel?: string
@@ -89,6 +96,8 @@ type Router = {
   // still warm is priced at the new part only.
   modelCaches: Record<string, { at: number; context: number }>
   architectModel: string
+  // The person's maxTier and minTier.
+  bounds: Bounds
   // Move the effort of routed turns, not only the model.
   routeEffort: boolean
   // Re-route generic spawns that arrive already set to Opus.
@@ -149,7 +158,9 @@ async function readUsage($: EngineInterface): Promise<Reading> {
 }
 
 const gateFor = (router: Router, budget: Budget): FableGate =>
-  fableGate(router.plan.plan, budget, router.session.fableTurns, router.limits)
+  capsBelowFable(router.bounds)
+    ? { ok: false, why: `maxTier is ${router.bounds.max}` }
+    : fableGate(router.plan.plan, budget, router.session.fableTurns, router.limits)
 
 // Spends one Fable use. Callers check the gate and call this in the same
 // synchronous stretch, with no await between, so parallel spawns can't all
@@ -201,12 +212,40 @@ async function statusText($: EngineInterface, router: Router): Promise<string> {
     `Fable: ${fable.ok ? 'available' : `off, ${fable.why}`}; ${session.fableTurns}/${limits.turnLimit} uses this session`,
     `Usage: 5-hour ${budget.fiveHour === undefined ? 'not reported' : `${budget.fiveHour}%`}, weekly ${budget.sevenDay ?? '?'}% (Fable ceilings ${limits.fiveHourCeiling}% / ${limits.weeklyCeiling}%)`,
     `Effort routing: ${router.routeEffort ? 'on' : 'off'}`,
+    `Model limits: max ${router.bounds.max ?? 'none'}, min ${router.bounds.min ?? 'none'}`,
+    ...Object.entries(await overridesOf($)).map(([name, value]) => `Set: ${name}=${value} (subagents the router leaves alone)`),
     decisionFileText(router.file),
     `Routed this session, by model: ${JSON.stringify(log.counts)}`,
     ...log.recent
       .slice(-5)
       .map(d => `  ${d.who.padEnd(8)} ${d.model.padEnd(6)} ${d.tier.padEnd(8)} ${d.reason}`),
   ].join('\n')
+}
+
+// A main-session request that wrote the conversation again: kept with the
+// engine's likely causes for the turn's usage line. Observe only; a failure
+// here never touches the request.
+async function noteMiss($: EngineInterface, router: Router, usage: TurnUsage | null): Promise<void> {
+  if (usage === null) return
+  try {
+    const causes = missOf(usage, undefined) === undefined ? undefined : (await $.session.usage()).promptCache?.lastMissCauses
+    const miss = missOf(usage, causes)
+    if (miss !== undefined) router.turnMisses = [...router.turnMisses, miss]
+  } catch (error) {
+    $.ui.log(`model-router: cache miss not recorded: ${reasonOf(error)}`, { to: 'debug' })
+  }
+}
+
+// The subagent model variables that are set, by name. The engine lists the
+// variables a module reads, so each name is spelled out.
+async function overridesOf($: EngineInterface): Promise<Record<string, string>> {
+  const pairs: [string, string | undefined][] = [
+    ['CLAUDE_CODE_SUBAGENT_MODEL', await $.env.get('CLAUDE_CODE_SUBAGENT_MODEL')],
+    ['CLAUDE_CODE_SUBAGENT_MODEL_FORCE', await $.env.get('CLAUDE_CODE_SUBAGENT_MODEL_FORCE')],
+    ['CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL', await $.env.get('CLAUDE_CODE_WORKFLOW_SUBAGENT_MODEL')],
+  ]
+
+  return Object.fromEntries(pairs.filter((pair): pair is [string, string] => pair[1] !== undefined && pair[1] !== ''))
 }
 
 // What the router can see about itself, as checks with a fix for each problem.
@@ -230,6 +269,8 @@ async function doctorText($: EngineInterface, router: Router): Promise<string> {
       agentsFailed: router.agentsFailed,
       seen: router.seen,
       decisions: Object.values(router.log.counts).reduce((sum, n) => sum + n, 0),
+      overrides: await overridesOf($),
+      bounds: router.bounds,
     }),
   )
 }
@@ -351,6 +392,7 @@ async function startTurn($: EngineInterface, router: Router, text: string): Prom
   router.turnBaseline = undefined
   router.turnEffort = undefined
   router.turnKeepEffort = false
+  router.turnMisses = []
   const taken = takePending(router, text)
   if (taken === undefined || router.session.mode === 'off') {
     router.turnModel = undefined
@@ -374,6 +416,11 @@ async function startTurn($: EngineInterface, router: Router, text: string): Prom
     const choice = modelFor('quick', { ok: false, why: 'not critical' }, contextTokens)
     if (choice.note !== undefined) reason = `${reason}; ${choice.note}`
     model = choice.model
+  }
+  const held = clampModel(model, router.bounds)
+  if (held.note !== undefined) {
+    model = held.model
+    reason = `${reason}; ${held.note}`
   }
   router.turnModel = model
   router.turnTier = taken.tier
@@ -452,11 +499,17 @@ export const register: Register = (on, options) => {
     state: {},
     pending: [],
     turnKeepEffort: false,
+    turnMisses: [],
     recent: DEFAULT_RECENT,
     agentsFailed: [],
     seen: { steps: 0, completes: 0, spawns: 0, effortSteps: 0 },
     modelCaches: {},
     architectModel: 'opus',
+    // Fable is too dear to be a floor, so minTier stops at Opus.
+    bounds: {
+      ...(isLevel(options.maxTier) ? { max: options.maxTier } : {}),
+      ...(isLevel(options.minTier) && options.minTier !== 'fable' ? { min: options.minTier } : {}),
+    },
     routeEffort: options.routeEffort !== false,
     rerouteOpus: options.rerouteOpusSubagents !== false,
     file: newDecisionFile(),
@@ -531,7 +584,12 @@ export const register: Register = (on, options) => {
     const model = router.turnModel
     const skip = !isMain || router.session.mode === 'off' || model === undefined
     if (isMain && skip) router.cacheModel = e.model
-    if (skip) return yield* next(e)
+    if (skip) {
+      const result = yield* next(e)
+      if (isMain) await noteMiss($, router, result.usage)
+
+      return result
+    }
 
     const swap = !isFamily(e.model, model)
     router.cacheModel = swap ? model : e.model
@@ -540,13 +598,14 @@ export const register: Register = (on, options) => {
         ? effortFor(router.turnTier, e.effort)
         : undefined
     router.turnEffort = level ?? (typeof e.effort === 'string' ? e.effort : undefined)
-    if (!swap && level === undefined) return yield* next(e)
+    const forwarded =
+      !swap && level === undefined
+        ? e
+        : { ...e, ...(swap ? { model } : {}), ...(level === undefined ? {} : { effort: level }) }
+    const result = yield* next(forwarded)
+    await noteMiss($, router, result.usage)
 
-    return yield* next({
-      ...e,
-      ...(swap ? { model } : {}),
-      ...(level === undefined ? {} : { effort: level }),
-    })
+    return result
   })
 
   // What a finished main-session turn used, for the savings report. Observe
@@ -574,6 +633,7 @@ export const register: Register = (on, options) => {
           cacheRead: usage.cache_read_input_tokens,
           cacheWrite5m: Math.max(0, written - hour),
           cacheWrite1h: hour,
+          ...(router.turnMisses.length > 0 ? { misses: router.turnMisses } : {}),
         })
         router.lastTurnModel = usage.model
         router.lastTurnEffort = router.turnEffort
@@ -640,7 +700,19 @@ export const register: Register = (on, options) => {
       return next(e)
     }
 
-    const routed = await spawnModel($, router, e)
+    const found = await spawnModel($, router, e)
+    // The bounds hold every new subagent but forks and resumes, which the
+    // engine keeps on their model; routing off leaves them as asked too.
+    const base = found?.model ?? e.model ?? (e.subagentType === ARCHITECT_TYPE ? router.architectModel : e.parentModel)
+    const held = router.session.mode === 'off' ? { model: base } : clampModel(base, router.bounds)
+    const routed =
+      held.note === undefined
+        ? found
+        : {
+            model: held.model,
+            tier: found?.tier ?? 'capped',
+            reason: `${found?.reason ?? `${e.subagentType}: asked ${base}`}; ${held.note}`,
+          }
     if (routed === undefined) {
       // Not routed, but logged to the file, so the log shows every model's source.
       await writeDecision($, router.file, {

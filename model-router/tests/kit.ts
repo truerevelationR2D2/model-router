@@ -26,6 +26,12 @@ export type World = {
   failWrites?: string
   // This many of the next fs.write calls throw, then writes succeed again.
   failNext?: number
+  // What each request reports reading and writing, and the engine's causes
+  // for the latest cache miss.
+  stepCache?: { read: number; write: number; hour?: number }
+  missCauses?: string[]
+  // Environment variables beyond the profile folder.
+  env?: Record<string, string>
 }
 
 export const account = (organizationType: string, organizationRateLimitTier = '') =>
@@ -56,7 +62,7 @@ export const world = (partial: Partial<World> = {}): World => ({
 
 // Returns the mock clock, for tests that move time on.
 export function engine(on: On, w: World) {
-  mock.env(on, { USERPROFILE: 'C:/Users/test' })
+  mock.env(on, { USERPROFILE: 'C:/Users/test', ...w.env })
   const clock = mock.clock(on, { now: 1_000 })
   on('settings.read', () => ({ value: w.settings ?? {} }))
   // The engine hands paths over in the platform's own spelling (backslashes on
@@ -80,7 +86,9 @@ export function engine(on: On, w: World) {
       startedAt: 0,
       context: { tokens: w.tokens ?? 1_000, window: 1_000_000 },
       rateLimits: w.limits,
-      ...(w.cacheWarm === undefined ? {} : { promptCache: { isWarm: w.cacheWarm, ttl: '5m' } }),
+      ...(w.cacheWarm === undefined && w.missCauses === undefined
+        ? {}
+        : { promptCache: { isWarm: w.cacheWarm ?? true, ttl: '1h', ...(w.missCauses ? { lastMissCauses: w.missCauses } : {}) } }),
     },
   }))
   on('agent.register', (_, e) => ({ value: { agent: `model-router:${e.name}` } }))
@@ -95,7 +103,19 @@ export function engine(on: On, w: World) {
     w.seen.push(['haiku', 'sonnet', 'opus', 'fable'].find(f => e.model.includes(f)) ?? e.model)
     w.efforts.push(e.effort === undefined ? undefined : String(e.effort))
 
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
+    const usage =
+      w.stepCache === undefined
+        ? null
+        : {
+            model: e.model,
+            input_tokens: 10,
+            output_tokens: 10,
+            cache_read_input_tokens: w.stepCache.read,
+            cache_creation_input_tokens: w.stepCache.write,
+            ephemeral_1h_input_tokens: w.stepCache.hour ?? 0,
+          }
+
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage }
   })
   on('turn.complete', (_, e) => ({ text: e.answer }))
   on('agent.spawn', (_, e) => ({ model: e.model ?? 'unset' }))

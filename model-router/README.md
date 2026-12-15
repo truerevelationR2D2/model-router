@@ -46,6 +46,14 @@ Generic subagents (`general-purpose`, `claude`) and workflow agents (`workflow-s
 
 Effort changes do not break the cache. Measured on 2026-12-15 with a 138K-token conversation, a turn that changed only the effort read 137,950 tokens from cache and wrote 16, on Opus and on Sonnet. A model switch read nothing and wrote all 138,056. Claude Code writes one-hour cache entries, priced at twice the input rate, so the guard uses that rate. A model the session used earlier keeps its own cache for that hour: moving back to it read 137,982 tokens and wrote 159. The guard counts that, and prices a move back at the new part only. `/router report` still compares cache written on effort-only turns with steady turns, so this can be rechecked.
 
+**Cache misses.** A cache miss heals on the next request, so a reading taken now never shows one. The router checks each main-session request instead: one that writes at least 20,000 tokens while reading under a tenth of that wrote the conversation again. It records the request with the causes Claude Code names (`model_changed`, `ttl_expired_1h`, `messages_rewritten`, `effort_changed` and others). `/router report` totals them by cause and splits the router's own model moves from everything else.
+
+## Model limits
+
+`maxTier` sets the strongest model a turn or new subagent may use, and `minTier` the weakest. Each is `none` by default. A model outside them is moved to the limit and the decision says so. A `maxTier` below `fable` keeps Fable off altogether. `minTier` stops at `opus`. If `maxTier` is below `minTier`, `maxTier` wins. Forks and resumed subagents keep their model, because Claude Code ignores a change to it. With routing off (`/router off`) the limits are off too.
+
+**Subagent model variables.** `CLAUDE_CODE_SUBAGENT_MODEL` and `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` do not override the router. In a test on Claude Code 2.1.345 a model set by the router at spawn time won over both, so they only set subagents the router leaves alone. `/router doctor` and `/router status` show any that are set.
+
 ## Commands
 
 `/router` shows the plan, mode, Fable status, usage, the decision file's path and recent decisions. If the file couldn't be opened it says why. If writes have failed, it shows how many this session, the last error and any lines still waiting. A failed write's line is kept and written with the next one, including after a plugin reload. It also takes these arguments:

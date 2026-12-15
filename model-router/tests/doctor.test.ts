@@ -13,6 +13,8 @@ const healthy: Facts = {
   agentsFailed: [],
   seen: { steps: 4, completes: 3, spawns: 1, effortSteps: 4 },
   decisions: 4,
+  overrides: {},
+  bounds: {},
 }
 
 const statusOf = (facts: Facts, name: string) => runChecks(facts).find(check => check.name === name)?.status
@@ -35,6 +37,20 @@ test('each problem is flagged with a fix', () => {
   expect(statusOf({ ...healthy, seen: { ...healthy.seen, effortSteps: 0 } }, 'Effort routing')).toBe('warn')
   expect(statusOf({ ...healthy, usage: { ...healthy.usage, contextTokens: undefined } }, 'Cache guard')).toBe('warn')
   expect(renderChecks(runChecks({ ...healthy, mode: 'off' }))).toMatch(/fix: Run \/router auto/)
+})
+
+test('a subagent model variable is shown as info, never a warning', async ($, on) => {
+  expect(statusOf({ ...healthy, overrides: { CLAUDE_CODE_SUBAGENT_MODEL_FORCE: 'opus' } }, 'Subagent overrides')).toBe('info')
+  const w = world({ env: { CLAUDE_CODE_SUBAGENT_MODEL: 'sonnet' } })
+  engine(on, w)
+  await $.session.start(start)
+  const { text } = await $.command.run({
+    command: 'router',
+    args: 'doctor',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 80 },
+  })
+  expect(text).toMatch(/\[info\] Subagent overrides: CLAUDE_CODE_SUBAGENT_MODEL=sonnet/)
 })
 
 test('before any turn the checks that need one say so rather than fail', () => {

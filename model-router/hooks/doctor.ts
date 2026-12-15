@@ -17,6 +17,9 @@ export type Facts = {
   agentsFailed: readonly string[]
   seen: { steps: number; completes: number; spawns: number; effortSteps: number }
   decisions: number
+  bounds: { max?: string; min?: string }
+  // Subagent model variables that are set, by name.
+  overrides: Readonly<Record<string, string>>
 }
 
 const MARKS: Readonly<Record<Status, string>> = { ok: 'ok', warn: 'WARN', fail: 'FAIL', info: 'info' }
@@ -145,6 +148,25 @@ const cacheCheck = ({ usage }: Facts): Check => {
   return { status: 'ok', name: 'Cache guard', detail: `context ${usage.contextTokens} tokens, cache ${usage.cacheWarm ? 'warm' : 'cold'}` }
 }
 
+// Tested on Claude Code 2.1.345: a model set at agent.spawn wins over both
+// CLAUDE_CODE_SUBAGENT_MODEL and CLAUDE_CODE_SUBAGENT_MODEL_FORCE, so these
+// only reach subagents the router leaves as they are.
+const overridesCheck = ({ overrides }: Facts): Check => {
+  const set = Object.entries(overrides)
+  if (set.length === 0) return { status: 'ok', name: 'Subagent overrides', detail: 'no subagent model variable set' }
+
+  return {
+    status: 'info',
+    name: 'Subagent overrides',
+    detail: `${set.map(([name, value]) => `${name}=${value}`).join(', ')}; the router's choice still wins, so this only sets subagents it leaves alone`,
+  }
+}
+
+const boundsCheck = ({ bounds }: Facts): Check =>
+  bounds.max === undefined && bounds.min === undefined
+    ? { status: 'ok', name: 'Model limits', detail: 'none set' }
+    : { status: 'info', name: 'Model limits', detail: `strongest ${bounds.max ?? 'any'}, weakest ${bounds.min ?? 'any'}` }
+
 const activityCheck = ({ decisions }: Facts): Check => ({
   status: 'info',
   name: 'Decisions this session',
@@ -160,6 +182,8 @@ export const runChecks = (facts: Facts): Check[] => [
   hooksCheck(facts),
   effortCheck(facts),
   cacheCheck(facts),
+  overridesCheck(facts),
+  boundsCheck(facts),
   activityCheck(facts),
 ]
 

@@ -374,3 +374,33 @@ export function parsePlan(json: string | undefined, missing = 'global config not
 
   return unknown(`unrecognised plan "${type || 'none'}"`)
 }
+
+// Model families from weakest to strongest, for maxTier and minTier.
+export const LEVELS = ['haiku', 'sonnet', 'opus', 'fable'] as const
+export type Level = (typeof LEVELS)[number]
+
+export type Bounds = { max?: Level; min?: Level }
+
+export const isLevel = (value: unknown): value is Level =>
+  typeof value === 'string' && (LEVELS as readonly string[]).includes(value)
+
+const rankOf = (model: string): number => LEVELS.findIndex(level => isFamily(model, level))
+
+// Whether a cap keeps Fable out altogether.
+export const capsBelowFable = (bounds: Bounds): boolean =>
+  bounds.max !== undefined && rankOf(bounds.max) < rankOf('fable')
+
+// Holds a model inside the person's bounds: raised to the floor, then lowered
+// to the cap, so a cap below the floor wins. A model of no known family is
+// left as it is.
+export function clampModel(model: string, bounds: Bounds): { model: string; note?: string } {
+  const rank = rankOf(model)
+  if (rank < 0) return { model }
+  const floor = bounds.min === undefined ? rank : Math.max(rank, rankOf(bounds.min))
+  const held = bounds.max === undefined ? floor : Math.min(floor, rankOf(bounds.max))
+  if (held === rank) return { model }
+  const level = LEVELS[held]
+  const which = held < rank ? `maxTier ${bounds.max}` : `minTier ${bounds.min}`
+
+  return { model: level, note: `held to ${which}` }
+}
