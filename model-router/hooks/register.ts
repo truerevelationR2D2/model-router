@@ -1,0 +1,520 @@
+// Routes each turn of the main session to the model its prompt needs, and
+// each generic or workflow subagent that names no model, or arrives set to
+// Opus, to one, with Fable kept to plans that include it and to critical work
+// under the usage ceilings.
+
+import type { EngineInterface, Register } from 'claude-code'
+
+import type { ModelRouterDecision, ModelRouterLog, ModelRouterSession } from '../types'
+import { agentSpecs, ARCHITECT_TYPE } from './agents'
+import { emptyLog, loadLog, newDecisionFile, openDecisionFile, saveLog, withDecision, writeDecision } from './log'
+import type { DecisionFile, SpawnDetail } from './log'
+import { detectPlan, reasonOf } from './plan'
+import {
+  classify,
+  fableGate,
+  includesFable,
+  isFamily,
+  MODELS,
+  modelFor,
+  settle,
+  TIERS,
+} from './policy'
+import type { Budget, FableGate, FableLimits, PlanInfo, RouterState, Tier } from './policy'
+
+// A decision waiting for its turn. `queued` is a prompt typed over a running
+// turn: it starts a turn later, in order, or is delivered into the running one.
+// `during` is the turn it was typed over; undefined when sent while idle.
+type Pending = { text: string; tier: Tier; model: string; reason: string; during?: string }
+
+type Reading = { budget: Budget; contextTokens?: number }
+
+// What the router knows for the session. `session` and `log` are mirrored into
+// the host's state so they survive a hot reload; the rest starts over.
+type Router = {
+  planSetting: string
+  downgradeVotes: number
+  limits: FableLimits
+  plan: PlanInfo
+  session: ModelRouterSession
+  log: ModelRouterLog
+  state: RouterState
+  // Decided at prompt.submit and taken by the turn.start whose text matches,
+  // so a prompt typed mid-turn never changes the running turn, and a turn
+  // nobody decided (a notification, a scheduled task) runs on the session's.
+  pending: Pending[]
+  // The running main turn's model and tier; undefined runs it on the session's own.
+  turnModel?: string
+  turnTier?: Tier
+  architectModel: string
+  // Re-route generic spawns that arrive already set to Opus.
+  rerouteOpus: boolean
+  file: DecisionFile
+}
+
+// Generic subagent types, whose model says nothing about the task: the router
+// picks one for them. Workflow agents are among them.
+const ROUTED_TYPES = new Set(['general-purpose', 'claude', 'workflow-subagent'])
+
+// Decisions for prompts that never get a turn of their own (delivered into a
+// running one) go once this many are waiting.
+const PENDING_MAX = 8
+
+const num = (value: unknown, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) ? value : fallback
+
+const isTier = (value: string): value is Tier =>
+  (TIERS as readonly string[]).includes(value)
+
+// A value an earlier version stored may not have today's shape.
+const isSession = (value: unknown): value is ModelRouterSession => {
+  if (typeof value !== 'object' || value === null) return false
+  const { mode, pin, fableTurns } = value as Record<string, unknown>
+
+  return (
+    (mode === 'auto' || mode === 'off' || mode === 'pinned') &&
+    typeof pin === 'string' &&
+    isTier(pin) &&
+    typeof fableTurns === 'number' &&
+    Number.isFinite(fableTurns)
+  )
+}
+
+// Read fresh every time: the engine answers from memory, and a cached context
+// size would let a turn that just grew past Haiku's cap through the guard.
+async function readUsage($: EngineInterface): Promise<Reading> {
+  try {
+    const usage = await $.session.usage()
+    const percent = (kind: string) =>
+      usage.rateLimits.find(limit => limit.kind === kind)?.percentUsed
+
+    return {
+      budget: { fiveHour: percent('five_hour'), sevenDay: percent('seven_day') },
+      contextTokens: usage.context.tokens,
+    }
+  } catch {
+    // No reading: fableGate keeps Fable closed and modelFor keeps off Haiku.
+    return { budget: {} }
+  }
+}
+
+const gateFor = (router: Router, budget: Budget): FableGate =>
+  fableGate(router.plan.plan, budget, router.session.fableTurns, router.limits)
+
+// Spends one Fable use. Callers check the gate and call this in the same
+// synchronous stretch, with no await between, so parallel spawns can't all
+// pass the limit before any of them counts.
+const spendFable = (router: Router): void => {
+  router.session = { ...router.session, fableTurns: router.session.fableTurns + 1 }
+}
+
+async function saveSession($: EngineInterface, router: Router): Promise<void> {
+  await $.state.set({ plugin: 'model-router', key: 'session' }, router.session)
+}
+
+// `detail` goes to the decision file only, never to the session log.
+async function record(
+  $: EngineInterface,
+  router: Router,
+  decision: ModelRouterDecision,
+  detail: SpawnDetail = {},
+): Promise<void> {
+  router.log = withDecision(router.log, decision)
+  await saveLog($, router.log)
+  await writeDecision($, router.file, decision, detail)
+}
+
+// Where decisions go, and what went wrong: an open failure and failed writes
+// are told apart, and failed writes stay listed after a later good one.
+function decisionFileText(file: DecisionFile): string {
+  if (file.path === undefined) {
+    return file.openError !== undefined
+      ? `Decision file: not opened (${file.openError})`
+      : 'Decision file: none (no home folder found)'
+  }
+  if (file.writeFailures === 0) return `Decision file: ${file.path}`
+  const waiting = file.pending.length > 0 ? `; ${file.pending.length} line(s) waiting for the next write` : ''
+  const plural = file.writeFailures === 1 ? '' : 's'
+
+  return `Decision file: ${file.path}; ${file.writeFailures} failed write${plural} this session (last: ${file.lastWriteError ?? 'unknown'})${waiting}`
+}
+
+async function statusText($: EngineInterface, router: Router): Promise<string> {
+  const { budget } = await readUsage($)
+  const fable = gateFor(router, budget)
+  const { limits, session, log } = router
+
+  return [
+    `Plan: ${router.plan.plan} (${router.plan.source})`,
+    `Mode: ${session.mode}${session.mode === 'pinned' ? ` to ${session.pin}` : ''}`,
+    `Last turn: ${router.turnModel ?? 'session model'}${router.turnTier ? ` (${router.turnTier})` : ''}`,
+    `Fable: ${fable.ok ? 'available' : `off, ${fable.why}`}; ${session.fableTurns}/${limits.turnLimit} uses this session`,
+    `Usage: 5-hour ${budget.fiveHour ?? '?'}%, weekly ${budget.sevenDay ?? '?'}% (Fable ceilings ${limits.fiveHourCeiling}% / ${limits.weeklyCeiling}%)`,
+    decisionFileText(router.file),
+    `Routed this session, by model: ${JSON.stringify(log.counts)}`,
+    ...log.recent
+      .slice(-5)
+      .map(d => `  ${d.who.padEnd(8)} ${d.model.padEnd(6)} ${d.tier.padEnd(8)} ${d.reason}`),
+  ].join('\n')
+}
+
+// The architect is Fable wherever the plan includes it; agent.spawn moves each
+// spawn to Opus while the gate is closed.
+async function registerAgents($: EngineInterface, router: Router): Promise<void> {
+  router.architectModel = includesFable(router.plan.plan) ? 'fable' : 'opus'
+  for (const spec of agentSpecs(router.architectModel)) {
+    await $.agent.register(spec).catch(error => {
+      $.ui.log(`model-router: agent ${spec.name} not registered: ${reasonOf(error)}`, {
+        to: 'debug',
+      })
+    })
+  }
+}
+
+async function routePrompt(
+  $: EngineInterface,
+  router: Router,
+  text: string,
+  during: string | undefined,
+): Promise<Pending> {
+  const { mode, pin } = router.session
+  // A pin applies at once; it does not wait for downgrade votes.
+  const settled =
+    mode === 'pinned'
+      ? { state: { current: pin }, tier: pin, reason: 'pinned' }
+      : settle(router.state, classify(text), router.downgradeVotes)
+  router.state = settled.state
+
+  const { budget, contextTokens } = await readUsage($)
+  const choice = modelFor(settled.tier, gateFor(router, budget), contextTokens)
+  const reason = choice.note ? `${settled.reason}; ${choice.note}` : settled.reason
+
+  return { text, tier: settled.tier, model: choice.model, reason, during }
+}
+
+// The decision made for this turn's prompt.
+// - Sent while idle: the newest entry with its text, since it starts its turn
+//   at once. Everything decided before it either ran or was delivered into a
+//   running turn, so all of that goes too.
+// - Queued: among the entries with its text, those typed over the same turn as
+//   the newest one, oldest first. A stale entry left by a prompt delivered into
+//   an earlier turn never wins, and two identical prompts queued together run
+//   in the order they were typed.
+// Only the taken entry goes otherwise, so each queued prompt keeps its decision.
+function takePending(router: Router, text: string): Pending | undefined {
+  const newest = router.pending.findLastIndex(pending => pending.text === text)
+  const latest = router.pending[newest]
+  if (latest === undefined) return undefined
+  if (latest.during === undefined) {
+    router.pending = router.pending.slice(newest + 1)
+
+    return latest
+  }
+
+  const index = router.pending.findIndex(
+    pending => pending.text === text && pending.during === latest.during,
+  )
+  const taken = router.pending[index]
+  router.pending = router.pending.filter((_, at) => at !== index)
+
+  return taken
+}
+
+// Takes the decision made for this turn, checks it again against what is true
+// now (a queued prompt may start long after it was decided), and records it.
+async function startTurn($: EngineInterface, router: Router, text: string): Promise<void> {
+  const taken = takePending(router, text)
+  if (taken === undefined || router.session.mode === 'off') {
+    router.turnModel = undefined
+    router.turnTier = undefined
+
+    return
+  }
+
+  const { budget, contextTokens } = await readUsage($)
+  let { model, reason } = taken
+  if (isFamily(model, 'fable')) {
+    // Checked and spent with no await between.
+    const fable = gateFor(router, budget)
+    if (fable.ok) {
+      spendFable(router)
+    } else {
+      model = MODELS.code
+      reason = `${reason}; ${fable.why}`
+    }
+  } else if (isFamily(model, 'haiku')) {
+    const choice = modelFor('quick', { ok: false, why: 'not critical' }, contextTokens)
+    if (choice.note !== undefined) reason = `${reason}; ${choice.note}`
+    model = choice.model
+  }
+  router.turnModel = model
+  router.turnTier = taken.tier
+  $.ui.status(`router: ${model} (${taken.tier})`)
+  await saveSession($, router)
+  await record($, router, { at: await $.clock.now(), who: 'turn', tier: taken.tier, model, reason })
+}
+
+// The model a spawn should run on, or undefined to leave it as asked.
+// A generic spawn is routed when it names no model, or when it arrives set to
+// Opus: the logs showed most generic and workflow spawns reach this hook
+// already on Opus though nobody named it, so Opus there is a default, not a
+// choice. Such a spawn is only ever moved down: never to Fable. A pinned
+// session leaves it on Opus, and one that stays in the Opus family keeps the
+// exact id it asked for.
+async function spawnModel(
+  $: EngineInterface,
+  router: Router,
+  spawn: { model?: string; subagentType: string; description: string; prompt: string },
+): Promise<{ model?: string; tier: string; reason: string } | undefined> {
+  const named =
+    spawn.model ??
+    (spawn.subagentType === ARCHITECT_TYPE ? router.architectModel : undefined)
+  const asksFable = named !== undefined && isFamily(named, 'fable')
+  const setToOpus = spawn.model !== undefined && isFamily(spawn.model, 'opus')
+  // With the router off only the Fable check applies.
+  const routes =
+    router.session.mode !== 'off' &&
+    ROUTED_TYPES.has(spawn.subagentType) &&
+    (spawn.model === undefined || (setToOpus && router.rerouteOpus && router.session.mode !== 'pinned'))
+  if (!asksFable && !routes) return undefined
+
+  const { budget } = await readUsage($)
+  // From here to the spend there is no await: check and spend are one step.
+  const fable = gateFor(router, budget)
+  if (asksFable) {
+    if (!fable.ok) {
+      return { model: MODELS.code, tier: 'critical', reason: `${spawn.subagentType} off Fable: ${fable.why}` }
+    }
+    spendFable(router)
+
+    return { tier: 'critical', reason: `${spawn.subagentType} on Fable` }
+  }
+
+  // The prompt leads: the quick rules read the start of the text.
+  const verdict = classify(`${spawn.prompt}\n${spawn.description}`)
+  const classified: Tier = verdict.kind === 'tier' ? verdict.tier : 'standard'
+  const tier: Tier = setToOpus && classified === 'critical' ? 'code' : classified
+  // A subagent starts with an empty context, so Haiku's cap never binds here.
+  const choice = modelFor(tier, fable, 0)
+  if (choice.model === MODELS.critical) spendFable(router)
+  const asked = setToOpus ? ' (asked opus)' : ''
+  // Staying in the family asked for keeps the exact id asked for.
+  const keep = spawn.model !== undefined && isFamily(spawn.model, choice.model)
+
+  return {
+    model: keep ? undefined : choice.model,
+    tier,
+    reason: `${spawn.subagentType}: ${verdict.reason}${asked}`,
+  }
+}
+
+export const register: Register = (on, options) => {
+  const router: Router = {
+    planSetting: typeof options.plan === 'string' ? options.plan : 'auto',
+    downgradeVotes: Math.max(1, num(options.downgradeVotes, 2)),
+    limits: {
+      weeklyCeiling: num(options.fableWeeklyCeiling, 50),
+      fiveHourCeiling: num(options.fableFiveHourCeiling, 70),
+      turnLimit: num(options.fableTurnLimit, 6),
+    },
+    plan: { plan: 'unknown', source: 'not detected yet' },
+    session: { mode: 'auto', pin: 'code', fableTurns: 0 },
+    log: emptyLog(),
+    state: {},
+    pending: [],
+    architectModel: 'opus',
+    rerouteOpus: options.rerouteOpusSubagents !== false,
+    file: newDecisionFile(),
+  }
+
+  // Also runs after a hot reload: the session values come back from the host.
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    const { value } = await $.state.get({ plugin: 'model-router', key: 'session' })
+    if (isSession(value)) router.session = value
+    router.log = await loadLog($)
+    await openDecisionFile($, router.file)
+    router.plan = await detectPlan($, router.planSetting)
+    await registerAgents($, router)
+    await $.command.register({
+      name: 'router',
+      description:
+        'Model router: status | auto | off | pin <quick|standard|code|critical> | plan',
+    })
+    $.ui.status(`router: ${router.session.mode === 'off' ? 'off' : router.plan.plan}`)
+
+    return started
+  })
+
+  on('prompt.submit', async ($, e, next) => {
+    const isPersons = ['composer', 'bridge', 'sdk'].includes(e.origin.kind)
+    const skip =
+      e.command !== undefined ||
+      e.isMeta === true ||
+      !isPersons ||
+      router.session.mode === 'off'
+    if (!skip) {
+      try {
+        const pending = await routePrompt($, router, e.text, e.turnId)
+        router.pending = [...router.pending, pending].slice(-PENDING_MAX)
+      } catch (error) {
+        // Routing fails open: the turn runs on the session's own model.
+        $.ui.log(`model-router: routing skipped: ${reasonOf(error)}`, { to: 'debug' })
+      }
+    }
+
+    return next(e)
+  })
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      try {
+        await startTurn($, router, e.text)
+      } catch (error) {
+        router.turnModel = undefined
+        router.turnTier = undefined
+        $.ui.log(`model-router: turn not routed: ${reasonOf(error)}`, { to: 'debug' })
+      }
+    }
+
+    return next(e)
+  })
+
+  // Every model request of the main loop in this turn goes to the turn's
+  // model, so a turn never switches mid-way and its cache stays warm.
+  on('turn.step', async function* ($, e, next) {
+    const model = router.turnModel
+    const isMain = e.agentId === undefined
+    const skip =
+      !isMain || router.session.mode === 'off' || model === undefined || isFamily(e.model, model)
+    if (skip) return yield* next(e)
+
+    return yield* next({ ...e, model })
+  })
+
+  // The Fable check runs even with the router off: turning routing off is
+  // never a way past the plan, the ceilings or the limit. A hook that throws
+  // here is skipped by the engine and the spawn starts as asked.
+  on('agent.spawn', async ($, e, next) => {
+    const detail: SpawnDetail = {
+      type: e.subagentType,
+      asked: e.model,
+      parent: e.parentModel,
+      workflow: e.workflow?.runId,
+    }
+    // A resumed agent keeps its model; the engine ignores a rewrite of it.
+    if (e.resume !== undefined) {
+      await writeDecision($, router.file, {
+        at: await $.clock.now(),
+        who: 'subagent',
+        tier: 'kept',
+        model: e.model ?? 'unset',
+        reason: `${e.subagentType}: resumed, keeps its model`,
+      }, { ...detail, kind: 'resume' })
+
+      return next(e)
+    }
+    // A fork always runs on its parent's model; one taken from a Fable main
+    // turn still counts against the session's Fable limit, and is recorded in
+    // the session log too so the Fable count can be explained.
+    if (e.fork) {
+      const fromMain = e.parentAgentId === undefined
+      const spends = fromMain && router.turnModel !== undefined && isFamily(router.turnModel, 'fable')
+      if (spends) spendFable(router)
+      const decision = {
+        at: await $.clock.now(),
+        who: 'subagent' as const,
+        tier: 'kept',
+        model: e.parentModel,
+        reason: spends ? 'fork of a Fable turn: one Fable use' : 'fork: runs on its parent model',
+      }
+      if (spends) {
+        await saveSession($, router)
+        await record($, router, decision, { ...detail, kind: 'fork' })
+      } else {
+        await writeDecision($, router.file, decision, { ...detail, kind: 'fork' })
+      }
+
+      return next(e)
+    }
+
+    const routed = await spawnModel($, router, e)
+    if (routed === undefined) {
+      // Not routed, but logged to the file, so the log shows every model's source.
+      await writeDecision($, router.file, {
+        at: await $.clock.now(),
+        who: 'subagent',
+        tier: 'kept',
+        model: e.model ?? 'unset',
+        reason: `${e.subagentType}: left as asked`,
+      }, detail)
+
+      return next(e)
+    }
+    await saveSession($, router)
+    await record($, router, {
+      at: await $.clock.now(),
+      who: 'subagent',
+      tier: routed.tier,
+      model: routed.model ?? e.model ?? router.architectModel,
+      reason: routed.reason,
+    }, detail)
+
+    return next(routed.model === undefined ? e : { ...e, model: routed.model })
+  })
+
+  // A model the person picks (/model, the picker, /config, the SDK) wins: the
+  // router stands down until /router auto. An automatic fallback ends the
+  // routing of the running turn only, so later steps stay on the fallback;
+  // the next turn is decided afresh.
+  on('classic.PostModelSwitch', async ($, e, next) => {
+    if (e.source === 'command' || e.source === 'picker' || e.source === 'sdk') {
+      router.session = { ...router.session, mode: 'off' }
+      router.pending = []
+      router.turnModel = undefined
+      router.turnTier = undefined
+      await saveSession($, router)
+      $.ui.status('router: off (model set by hand)')
+    } else if (e.source === 'auto') {
+      router.turnModel = undefined
+      $.ui.status('router: fallback in effect for this turn')
+    }
+
+    return next(e)
+  })
+
+  on('command.run', { command: 'router' }, async ($, e) => {
+    const [verb = 'status', arg = ''] = e.args.trim().toLowerCase().split(/\s+/)
+
+    if (verb === 'auto' || verb === 'off') {
+      router.session = { ...router.session, mode: verb }
+      if (verb === 'off') {
+        router.pending = []
+        router.turnModel = undefined
+        router.turnTier = undefined
+      }
+      await saveSession($, router)
+      $.ui.status(`router: ${verb}`)
+
+      return { text: `Router ${verb === 'auto' ? 'on' : 'off'}.` }
+    }
+    if (verb === 'pin') {
+      if (!isTier(arg)) return { text: `Pin to one of: ${TIERS.join(', ')}.` }
+      router.session = { ...router.session, mode: 'pinned', pin: arg }
+      await saveSession($, router)
+
+      return { text: `Router pinned to ${arg} from the next turn; Fable rules still apply.` }
+    }
+    if (verb === 'plan') {
+      router.plan = await detectPlan($, router.planSetting)
+      await registerAgents($, router)
+
+      return { text: `Plan: ${router.plan.plan} (${router.plan.source}); architect on ${router.architectModel}.` }
+    }
+    if (verb !== 'status' && verb !== '') {
+      return { text: `Unknown /router command "${verb.slice(0, 20)}". Use status, auto, off, pin <tier> or plan.` }
+    }
+
+    return { text: await statusText($, router) }
+  })
+}

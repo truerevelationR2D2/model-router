@@ -1,0 +1,47 @@
+{
+  "name": "model-router",
+  "version": "0.2.0",
+  "author": { "name": "rcarter" },
+  "license": "MIT",
+  "types": "./types/index.d.ts",
+  "description": "Routes each turn and subagent to Haiku, Sonnet, Opus or Fable by what the prompt needs; Fable only on plans that include it and under usage ceilings.",
+  "userConfig": {
+    "plan": {
+      "type": "string",
+      "title": "Subscription plan",
+      "description": "auto reads it from Claude Code's global config; set it by hand if detection is wrong.",
+      "options": ["auto", "pro", "max5x", "max20x", "ultra", "team-premium", "team-standard", "api"],
+      "default": "auto"
+    },
+    "fableWeeklyCeiling": {
+      "type": "number",
+      "title": "Fable weekly ceiling (%)",
+      "description": "No Fable once weekly usage reaches this percentage.",
+      "default": 50
+    },
+    "fableFiveHourCeiling": {
+      "type": "number",
+      "title": "Fable 5-hour ceiling (%)",
+      "description": "No Fable once 5-hour usage reaches this percentage.",
+      "default": 70
+    },
+    "fableTurnLimit": {
+      "type": "number",
+      "title": "Fable turns per session",
+      "description": "Most Fable turns and Fable subagents in one session. A fork of a Fable turn always runs on Fable and can take the count past this.",
+      "default": 6
+    },
+    "rerouteOpusSubagents": {
+      "type": "boolean",
+      "title": "Re-route generic subagents set to Opus",
+      "description": "Generic and workflow subagents that arrive set to Opus are routed by their task, and only ever moved down. Turn off to leave them on Opus.",
+      "default": true
+    },
+    "downgradeVotes": {
+      "type": "number",
+      "title": "Prompts before moving to a cheaper model",
+      "description": "Lower-tier prompts in a row needed before the main session drops a tier.",
+      "default": 2
+    }
+  }
+}

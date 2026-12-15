@@ -1,0 +1,6 @@
+{
+  "name": "rcarter-local",
+  "description": "Personal marketplace for the model-router plugin: routes Claude Code turns and subagents to the model the work needs.",
+  "owner": { "name": "rcarter" },
+  "plugins": [{ "name": "model-router", "source": "./model-router", "description": "Routes each turn and each generic or workflow subagent to Haiku, Sonnet, Opus or Fable by task, and logs every decision." }]
+}
