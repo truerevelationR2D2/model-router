@@ -160,9 +160,12 @@ test('Fable only on plans that include it and under every ceiling', async () => 
   expect(fableGate('unknown', {}, 0, LIMITS).ok).toBe(false)
   expect(fableGate('api', {}, 0, LIMITS).ok).toBe(false)
   expect(fableGate('max5x', { sevenDay: 10, fiveHour: 10 }, 0, LIMITS).ok).toBe(true)
-  // No reading yet is not headroom, for either window.
+  // No weekly reading yet is not headroom.
   expect(fableGate('max5x', {}, 0, LIMITS).ok).toBe(false)
-  expect(fableGate('max5x', { sevenDay: 10 }, 0, LIMITS).ok).toBe(false)
+  expect(fableGate('max5x', { fiveHour: 10 }, 0, LIMITS).ok).toBe(false)
+  // An account that reports only the weekly window keeps Fable under it.
+  expect(fableGate('max5x', { sevenDay: 10 }, 0, LIMITS).ok).toBe(true)
+  expect(fableGate('max5x', { sevenDay: 50 }, 0, LIMITS).ok).toBe(false)
   expect(fableGate('max5x', { sevenDay: 50, fiveHour: 10 }, 0, LIMITS).ok).toBe(false)
   expect(fableGate('max20x', { sevenDay: 10, fiveHour: 70 }, 0, LIMITS).ok).toBe(false)
   expect(fableGate('max20x', { sevenDay: 10, fiveHour: 10 }, 6, LIMITS).ok).toBe(false)

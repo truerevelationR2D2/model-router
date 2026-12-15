@@ -300,10 +300,10 @@ export function fableGate(
   if (budget.sevenDay >= limits.weeklyCeiling) {
     return { ok: false, why: `weekly usage ${budget.sevenDay}% is at the Fable ceiling` }
   }
-  if (budget.fiveHour === undefined) {
-    return { ok: false, why: 'no 5-hour usage reading yet' }
-  }
-  if (budget.fiveHour >= limits.fiveHourCeiling) {
+  // Some accounts' responses carry only the weekly window. With no 5-hour
+  // window reported, the weekly ceiling and the per-session turn limit stand
+  // guard; a 5-hour reading, once one comes, is held to its own ceiling.
+  if (budget.fiveHour !== undefined && budget.fiveHour >= limits.fiveHourCeiling) {
     return { ok: false, why: `5-hour usage ${budget.fiveHour}% is at the Fable ceiling` }
   }
   if (fableTurns >= limits.turnLimit) {

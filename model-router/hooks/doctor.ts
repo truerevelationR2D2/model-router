@@ -44,6 +44,13 @@ const usageCheck = ({ usage, plan }: Facts): Check => {
   if (hasBoth) {
     return { status: 'ok', name: 'Usage reading', detail: `5-hour ${usage.fiveHour}%, weekly ${usage.sevenDay}%` }
   }
+  if (usage.sevenDay !== undefined) {
+    return {
+      status: 'ok',
+      name: 'Usage reading',
+      detail: `weekly ${usage.sevenDay}%; your account reports no 5-hour window, so Fable is held to the weekly ceiling and the per-session turn limit`,
+    }
+  }
   if (plan.plan === 'api') {
     return { status: 'info', name: 'Usage reading', detail: 'none on API billing; Fable stays off' }
   }
@@ -51,7 +58,7 @@ const usageCheck = ({ usage, plan }: Facts): Check => {
   return {
     status: 'warn',
     name: 'Usage reading',
-    detail: 'no 5-hour or weekly reading yet, so Fable stays closed',
+    detail: 'no weekly reading yet, so Fable stays closed',
     fix: 'It appears after the first model response on a subscription. Run /router status after one reply.',
   }
 }

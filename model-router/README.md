@@ -21,9 +21,9 @@ Routes each turn of a Claude Code session, and each generic or workflow subagent
 4. **One model per turn.** The decision is made when you send a prompt and is taken when the next turn starts. It holds for every step of that turn. A prompt typed mid-turn applies from the next turn. A turn the router didn't decide (notifications, scheduled tasks, slash commands) runs on the session's own model. If Claude Code falls back to another model mid-turn, the rest of that turn stays on the fallback, and the next turn is routed again.
 5. **Fable gate.** Fable is used only when all of these hold. Otherwise critical work runs on Opus.
    - The plan includes Fable.
-   - Both a weekly and a 5-hour usage reading exist. There are none before the session's first response, so the first turn never uses Fable.
+   - A weekly usage reading exists. There is none before the session's first response, so the first turn never uses Fable.
    - Weekly usage is under `fableWeeklyCeiling` (default 50%).
-   - 5-hour usage is under `fableFiveHourCeiling` (default 70%).
+   - 5-hour usage is under `fableFiveHourCeiling` (default 70%), when the account reports a 5-hour window. Some accounts report only the weekly one; then the weekly ceiling and the turn limit decide.
    - The session has used fewer than `fableTurnLimit` (default 6) Fable turns and subagents. A use is counted in the same step as the check, so subagents started together can't overshoot it. The one exception is a fork taken from a Fable turn: it always runs on its parent's model, so the router can't refuse it. It is counted, and it can take the count past the limit (see Limits).
 6. **Haiku guard.** A turn stays off Haiku when the context passes 150,000 tokens, or when its size isn't known yet. A queued prompt is checked again when its turn starts.
 

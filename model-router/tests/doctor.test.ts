@@ -27,6 +27,8 @@ test('each problem is flagged with a fix', () => {
   expect(statusOf({ ...healthy, plan: { plan: 'unknown', source: 'no subscription account in global config' } }, 'Plan')).toBe('warn')
   expect(statusOf({ ...healthy, mode: 'off' }, 'Mode')).toBe('warn')
   expect(statusOf({ ...healthy, usage: { contextTokens: 1 } }, 'Usage reading')).toBe('warn')
+  // Weekly alone is how some accounts report: fine, not a warning.
+  expect(statusOf({ ...healthy, usage: { ...healthy.usage, fiveHour: undefined } }, 'Usage reading')).toBe('ok')
   expect(statusOf({ ...healthy, file: { writeFailures: 0, waiting: 0, openError: 'EACCES' } }, 'Decision file')).toBe('fail')
   expect(statusOf({ ...healthy, file: { ...healthy.file, writeFailures: 2, lastWriteError: 'EBUSY' } }, 'Decision file')).toBe('warn')
   expect(statusOf({ ...healthy, agentsFailed: ['scout'] }, 'Agents')).toBe('warn')

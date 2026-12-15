@@ -33,7 +33,7 @@ export const account = (organizationType: string, organizationRateLimitTier = ''
 
 export const MAX = account('claude_max', 'default_claude_max_5x')
 
-// Both windows: a missing 5-hour reading closes Fable too.
+// Both windows, as most accounts report them.
 export const HEADROOM: Limits = [
   { kind: 'seven_day', percentUsed: 10 },
   { kind: 'five_hour', percentUsed: 10 },

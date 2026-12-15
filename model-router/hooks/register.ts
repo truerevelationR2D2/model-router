@@ -199,7 +199,7 @@ async function statusText($: EngineInterface, router: Router): Promise<string> {
     `Mode: ${session.mode}${session.mode === 'pinned' ? ` to ${session.pin}` : ''}`,
     `Last turn: ${router.turnModel ?? 'session model'}${router.turnTier ? ` (${router.turnTier})` : ''}`,
     `Fable: ${fable.ok ? 'available' : `off, ${fable.why}`}; ${session.fableTurns}/${limits.turnLimit} uses this session`,
-    `Usage: 5-hour ${budget.fiveHour ?? '?'}%, weekly ${budget.sevenDay ?? '?'}% (Fable ceilings ${limits.fiveHourCeiling}% / ${limits.weeklyCeiling}%)`,
+    `Usage: 5-hour ${budget.fiveHour === undefined ? 'not reported' : `${budget.fiveHour}%`}, weekly ${budget.sevenDay ?? '?'}% (Fable ceilings ${limits.fiveHourCeiling}% / ${limits.weeklyCeiling}%)`,
     `Effort routing: ${router.routeEffort ? 'on' : 'off'}`,
     decisionFileText(router.file),
     `Routed this session, by model: ${JSON.stringify(log.counts)}`,
