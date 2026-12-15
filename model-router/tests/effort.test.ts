@@ -141,7 +141,7 @@ test('/router report reads this session', async ($, on) => {
 test('a long warm conversation is not moved to a cheaper model when the rewrite costs more than it saves', () => {
   const big = { from: 'claude-opus-5-5', to: 'sonnet', context: 200_000, warm: true }
   expect(cacheGuard(big).stay).toBe(true)
-  expect(cacheGuard(big).note).toMatch(/rewrite them for about \$0\.46/)
+  expect(cacheGuard(big).note).toMatch(/for about \$0\.46/)
   // Small conversations, cold caches, moves up and moves off Fable are never held.
   expect(cacheGuard({ ...big, context: 10_000 }).stay).toBe(false)
   expect(cacheGuard({ ...big, warm: false }).stay).toBe(false)
@@ -190,4 +190,13 @@ test('a turn after a model change is marked, and its cache rewrite is priced out
   const text = renderReport(summary, 'this session')
   expect(text).toMatch(/1 turn\(s\) began on another model; rewriting the conversation cost about \$2\.40/)
   expect(text).toMatch(/Cache written per turn: 1000 tokens after an effort-only change/)
+})
+
+test('one-hour cache writes cost twice the input rate, and a warm target cache only needs the new part', () => {
+  const big = { from: 'claude-opus-5-5', to: 'sonnet', context: 200_000, warm: true }
+  expect(cacheGuard({ ...big, ttl: '1h' }).note).toMatch(/about \$0\.76/)
+  // Sonnet already holds 195K of the 200K from an hour-cache entry still warm: the move is cheap.
+  expect(cacheGuard({ ...big, ttl: '1h', targetCached: 195_000 }).stay).toBe(false)
+  // Only 40K of it: still too dear.
+  expect(cacheGuard({ ...big, ttl: '1h', targetCached: 40_000 }).stay).toBe(true)
 })

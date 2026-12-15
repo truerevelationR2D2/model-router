@@ -44,7 +44,7 @@ Generic subagents (`general-purpose`, `claude`) and workflow agents (`workflow-s
 
 **Cache.** A prompt cache belongs to one model, so moving a long conversation to a cheaper model makes the next request write the whole conversation again at the cache-write price, which can cost more than the cheaper model saves. Before it moves a turn down, the router prices that rewrite against the saving over the next three turns. If the rewrite costs more it stays on the current model, notes why in the decision reason, and moves once the cache has gone cold, when the rewrite would happen anyway. Moves up, conversations under 20,000 tokens and a pinned session are never held back.
 
-Effort changes can also break the cache. Anthropic's API docs say a top-level effort change does, and that the per-message path Claude Code uses on these models does not. This hasn't been confirmed here, so `/router report` shows how much cache is written on turns where only the effort changed against turns that changed nothing. Turn `routeEffort` off if the first number is much higher.
+Effort changes do not break the cache. Measured on 2026-12-15 with a 138K-token conversation, a turn that changed only the effort read 137,950 tokens from cache and wrote 16, on Opus and on Sonnet. A model switch read nothing and wrote all 138,056. Claude Code writes one-hour cache entries, priced at twice the input rate, so the guard uses that rate. A model the session used earlier keeps its own cache for that hour: moving back to it read 137,982 tokens and wrote 159. The guard counts that, and prices a move back at the new part only. `/router report` still compares cache written on effort-only turns with steady turns, so this can be rechecked.
 
 ## Commands
 

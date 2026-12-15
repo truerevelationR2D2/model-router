@@ -17,7 +17,9 @@ export const CACHE_GUARD_MIN_TOKENS = 20_000
 // How many turns the cheaper model is expected to stay in use. The router
 // moves down only after several lower-tier prompts, so a few is fair.
 const HORIZON_TURNS = 3
-const WRITE_FACTOR = 1.25
+// A cache write costs this many times the input rate, by how long it lives.
+// Claude Code writes one-hour entries; measured 2026-12-15 (cache-exp A1..A8).
+const WRITE_FACTOR = { '5m': 1.25, '1h': 2 } as const
 const TOKENS_PER_RATE = 1_000_000
 const CENTS = 100
 
@@ -37,8 +39,12 @@ export function cacheGuard(request: {
   context?: number
   warm?: boolean
   recent?: Recent
+  ttl?: '5m' | '1h'
+  // Tokens of this conversation the target model still holds in its own cache
+  // from earlier in the session: only the rest has to be written again.
+  targetCached?: number
 }): Guard {
-  const { from, to, context, warm, recent = DEFAULT_RECENT } = request
+  const { from, to, context, warm, recent = DEFAULT_RECENT, ttl = '5m', targetCached = 0 } = request
   const fromFamily = from === undefined ? undefined : familyOf(from)
   const toFamily = familyOf(to)
   if (fromFamily === undefined || toFamily === undefined || fromFamily === toFamily) return { stay: false }
@@ -49,7 +55,9 @@ export function cacheGuard(request: {
   const now = RATES[toFamily]
   if (now.output >= was.output) return { stay: false }
 
-  const rewrite = (context * (now.input * WRITE_FACTOR - was.read)) / TOKENS_PER_RATE
+  const unwritten = Math.max(0, context - targetCached)
+  const rewrite =
+    (unwritten * now.input * WRITE_FACTOR[ttl] + targetCached * now.read - context * was.read) / TOKENS_PER_RATE
   const perTurn =
     (context * (was.read - now.read) + recent.fresh * (was.input - now.input) + recent.output * (was.output - now.output)) /
     TOKENS_PER_RATE
@@ -58,6 +66,6 @@ export function cacheGuard(request: {
 
   return {
     stay: true,
-    note: `stayed on ${fromFamily}: the cache holds ${context} tokens, a move to ${toFamily} would rewrite them for about ${dollars(rewrite)} and save about ${dollars(saving)} over ${HORIZON_TURNS} turns`,
+    note: `stayed on ${fromFamily}: the cache holds ${context} tokens, a move to ${toFamily} would write ${unwritten} of them again for about ${dollars(rewrite)} and save about ${dollars(saving)} over ${HORIZON_TURNS} turns`,
   }
 }

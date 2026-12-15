@@ -9,6 +9,7 @@ import type { ModelRouterDecision, ModelRouterLog, ModelRouterSession } from '..
 import { agentSpecs, ARCHITECT_TYPE } from './agents'
 import { cacheGuard, DEFAULT_RECENT } from './cache'
 import type { Recent } from './cache'
+import { familyOf } from './prices'
 import { asksForDeepThought, effortFor } from './effort'
 import {
   emptyLog,
@@ -48,7 +49,7 @@ type Pending = {
   keepEffort: boolean
 }
 
-type Reading = { budget: Budget; contextTokens?: number; cacheWarm?: boolean }
+type Reading = { budget: Budget; contextTokens?: number; cacheWarm?: boolean; cacheTtl?: '5m' | '1h' }
 
 // What the router knows for the session. `session` and `log` are mirrored into
 // the host's state so they survive a hot reload; the rest starts over.
@@ -78,6 +79,10 @@ type Router = {
   lastTurnModel?: string
   lastTurnEffort?: string
   recent: Recent
+  // Per model family: when this session last finished a turn on it and how
+  // big the conversation was then, so a move back to a model whose cache is
+  // still warm is priced at the new part only.
+  modelCaches: Record<string, { at: number; context: number }>
   architectModel: string
   // Move the effort of routed turns, not only the model.
   routeEffort: boolean
@@ -93,6 +98,10 @@ const ROUTED_TYPES = new Set(['general-purpose', 'claude', 'workflow-subagent'])
 // Decisions for prompts that never get a turn of their own (delivered into a
 // running one) go once this many are waiting.
 const PENDING_MAX = 8
+
+// How long a prompt cache entry lives after its last use.
+const MINUTE_MS = 60_000
+const TTL_MS = { '5m': 5 * MINUTE_MS, '1h': 60 * MINUTE_MS } as const
 
 const num = (value: unknown, fallback: number): number =>
   typeof value === 'number' && Number.isFinite(value) ? value : fallback
@@ -126,6 +135,7 @@ async function readUsage($: EngineInterface): Promise<Reading> {
       budget: { fiveHour: percent('five_hour'), sevenDay: percent('seven_day') },
       contextTokens: usage.context.tokens,
       cacheWarm: usage.promptCache?.isWarm,
+      cacheTtl: usage.promptCache?.ttl,
     }
   } catch {
     // No reading: fableGate keeps Fable closed and modelFor keeps off Haiku.
@@ -249,14 +259,25 @@ async function routePrompt(
       : settle(router.state, classify(text), router.downgradeVotes)
   router.state = settled.state
 
-  const { budget, contextTokens, cacheWarm } = await readUsage($)
+  const { budget, contextTokens, cacheWarm, cacheTtl } = await readUsage($)
   const wanted = modelFor(settled.tier, gateFor(router, budget), contextTokens)
+  const now = await $.clock.now()
+  const held = router.modelCaches[familyOf(wanted.model) ?? wanted.model]
+  const targetCached = held !== undefined && now - held.at < TTL_MS[cacheTtl ?? '5m'] ? held.context : 0
   // A move down that would cost more to rewrite the cache than it saves waits
   // for the cache to go cold. A pin applies at once.
   const hold =
     mode === 'pinned'
       ? { stay: false, note: undefined }
-      : cacheGuard({ from: router.cacheModel, to: wanted.model, context: contextTokens, warm: cacheWarm, recent: router.recent })
+      : cacheGuard({
+          from: router.cacheModel,
+          to: wanted.model,
+          context: contextTokens,
+          warm: cacheWarm,
+          recent: router.recent,
+          ttl: cacheTtl,
+          targetCached,
+        })
   const choice =
     hold.stay && router.cacheModel !== undefined ? { model: router.cacheModel, note: hold.note } : wanted
   const reason = choice.note ? `${settled.reason}; ${choice.note}` : settled.reason
@@ -400,6 +421,7 @@ export const register: Register = (on, options) => {
     pending: [],
     turnKeepEffort: false,
     recent: DEFAULT_RECENT,
+    modelCaches: {},
     architectModel: 'opus',
     routeEffort: options.routeEffort !== false,
     rerouteOpus: options.rerouteOpusSubagents !== false,
@@ -514,6 +536,13 @@ export const register: Register = (on, options) => {
         router.lastTurnModel = usage.model
         router.lastTurnEffort = router.turnEffort
         router.recent = { output: usage.output_tokens, fresh: usage.input_tokens }
+        const { contextTokens } = await readUsage($)
+        if (contextTokens !== undefined) {
+          router.modelCaches = {
+            ...router.modelCaches,
+            [familyOf(usage.model) ?? usage.model]: { at: await $.clock.now(), context: contextTokens },
+          }
+        }
       } catch (error) {
         $.ui.log(`model-router: usage not recorded: ${reasonOf(error)}`, { to: 'debug' })
       }
