@@ -1,7 +1,8 @@
 import { expect, test } from 'claude-code/testing'
 
 import { capsBelowFable, clampModel, fitHaiku } from '../hooks/policy'
-import { engine, logLines, REFACTOR, spawn, start, status, step, submit, THREAT, world } from './kit'
+import { saveSession } from '../hooks/register'
+import { complete, engine, logLines, REFACTOR, spawn, start, status, step, submit, THREAT, world } from './kit'
 
 test('a model is raised to the floor and lowered to the cap', () => {
   expect(clampModel('claude-opus-5-5', { max: 'sonnet' })).toEqual({ model: 'sonnet', note: 'held to maxTier sonnet' })
@@ -120,4 +121,56 @@ test('maxTier haiku holds a small conversation to Haiku', { options: { maxTier: 
   await $.turn.start({ text: REFACTOR, turnId: 'T1' } as never)
   await step($, 'T1', 0)
   expect(small.seen).toEqual(['haiku'])
+})
+
+test('a failed state save is logged, not thrown, so the decision still stands', async () => {
+  const logged: string[] = []
+  const failing = {
+    state: { set: () => Promise.reject(new Error('state unavailable')) },
+    ui: { log: (text: string) => logged.push(text) },
+  }
+  await saveSession(failing as never, { session: { mode: 'auto', pin: 'code', fableTurns: 1 } })
+  expect(logged).toEqual(['model-router: session not saved: state unavailable'])
+})
+
+test('a new session on the same router starts clean', async ($, on) => {
+  const w = world({ noSession: false })
+  engine(on, w)
+  await $.session.start(start)
+  await $.command.run({ command: 'router', args: 'off', origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
+  expect(await status($)).toMatch(/Mode: off/)
+  w.noSession = true
+  await $.session.start(start)
+  expect(await status($)).toMatch(/Mode: auto/)
+})
+
+test('a Haiku turn moves off Haiku when the conversation outgrows it mid-turn', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await $.session.start(start)
+  await submit($, 'thanks')
+  await $.turn.start({ text: 'thanks', turnId: 'T1' } as never)
+  await step($, 'T1', 0)
+  w.tokens = 230_000
+  await step($, 'T1', 1)
+  expect(w.seen).toEqual(['haiku', 'sonnet'])
+})
+
+test('the cache guard prices the move minTier will make', { options: { minTier: 'sonnet' } }, async ($, on) => {
+  const w = world({ tokens: 100_000, cacheWarm: true })
+  engine(on, w)
+  await $.session.start(start)
+  await submit($, REFACTOR)
+  await $.turn.start({ text: REFACTOR, turnId: 'T1' } as never)
+  await step($, 'T1', 0)
+  await complete($, 'T1', 'claude-opus-5-5', { input: 3_000, output: 3_000, read: 100_000 })
+  for (const turnId of ['T2', 'T3']) {
+    await submit($, 'thanks')
+    await $.turn.start({ text: 'thanks', turnId } as never)
+    await step($, turnId, 0)
+    await complete($, turnId, 'claude-opus-5-5', { input: 3_000, output: 3_000, read: 100_000 })
+  }
+  expect(w.seen).toEqual(['opus', 'opus', 'opus'])
+  // A held turn is counted under its family, not the full id.
+  expect(await status($)).not.toMatch(/"claude-opus-5-5"/)
 })

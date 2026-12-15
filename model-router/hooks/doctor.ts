@@ -24,15 +24,21 @@ export type Facts = {
 
 const MARKS: Readonly<Record<Status, string>> = { ok: 'ok', warn: 'WARN', fail: 'FAIL', info: 'info' }
 
-const planCheck = ({ plan }: Facts): Check =>
-  plan.plan === 'unknown'
-    ? {
-        status: 'warn',
-        name: 'Plan',
-        detail: `not detected (${plan.source}); Fable stays off`,
-        fix: 'Set the plan option in the plugin settings to your plan.',
-      }
-    : { status: 'ok', name: 'Plan', detail: `${plan.plan} (${plan.source})` }
+const planCheck = ({ plan }: Facts): Check => {
+  if (plan.plan !== 'unknown') return { status: 'ok', name: 'Plan', detail: `${plan.plan} (${plan.source})` }
+  // Unreadable settings could hide API billing, so the plan option can't
+  // stand in for them: the settings file is what needs fixing.
+  const unreadable = plan.source.startsWith('settings unreadable')
+
+  return {
+    status: 'warn',
+    name: 'Plan',
+    detail: `not detected (${plan.source}); Fable stays off`,
+    fix: unreadable
+      ? "Fix your Claude Code settings.json (it can't be read). Until then the plan option isn't used, since the settings could set API billing."
+      : 'Set the plan option in the plugin settings to your plan.',
+  }
+}
 
 const modeCheck = ({ mode }: Facts): Check => {
   if (mode === 'off') {
@@ -126,15 +132,18 @@ const effortCheck = ({ routeEffort, seen }: Facts): Check => {
     return {
       status: 'warn',
       name: 'Effort routing',
-      detail: 'on, but no request carried an effort level, so nothing can be adjusted',
-      fix: 'The model in use may not take an effort setting, or CLAUDE_CODE_EFFORT_LEVEL is "auto" or "unset".',
+      detail: 'on, but no request carried a named effort level, so nothing can be adjusted',
+      fix: 'The model in use may not take an effort setting, it may be sent an integer thinking budget, or CLAUDE_CODE_EFFORT_LEVEL is "auto" or "unset".',
     }
   }
 
   return { status: 'ok', name: 'Effort routing', detail: `on; ${seen.effortSteps} of ${seen.steps} request(s) carried an effort level` }
 }
 
-const cacheCheck = ({ usage }: Facts): Check => {
+const cacheCheck = ({ usage, seen }: Facts): Check => {
+  if (usage.contextTokens === undefined && seen.steps === 0) {
+    return { status: 'info', name: 'Cache guard', detail: 'no context size until the first reply' }
+  }
   if (usage.contextTokens === undefined) {
     return {
       status: 'warn',

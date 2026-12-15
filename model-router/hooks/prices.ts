@@ -21,9 +21,10 @@ const FABLE_INPUT = 8
 const FABLE_OUTPUT = 40
 const FABLE_READ = 0.2
 
-// A cache write costs this many times the input rate: five minutes, one hour.
-const WRITE_5M_FACTOR = 1.25
-const WRITE_1H_FACTOR = 2
+// A cache write costs this many times the input rate, by how long the entry
+// lives. Claude Code writes one-hour entries; measured 2026-12-15 (cache-exp
+// A1..A8). The cache guard prices moves from these same factors.
+export const WRITE_FACTOR = { '5m': 1.25, '1h': 2 } as const
 const TOKENS_PER_RATE = 1_000_000
 
 export const RATES: Readonly<Record<Family, Rate>> = {
@@ -55,8 +56,8 @@ export function costOf(tokens: Tokens, model: string): number | undefined {
     tokens.input * rate.input +
     tokens.output * rate.output +
     tokens.cacheRead * rate.read +
-    tokens.cacheWrite5m * rate.input * WRITE_5M_FACTOR +
-    tokens.cacheWrite1h * rate.input * WRITE_1H_FACTOR
+    tokens.cacheWrite5m * rate.input * WRITE_FACTOR['5m'] +
+    tokens.cacheWrite1h * rate.input * WRITE_FACTOR['1h']
 
   return total / TOKENS_PER_RATE
 }

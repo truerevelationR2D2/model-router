@@ -183,6 +183,8 @@ test('a turn after a model change is marked, and its cache rewrite is priced out
   const summary = summarize([lines])
   expect(summary.switchedTurns).toBe(1)
   expect(Math.round(summary.rewriteCost * 1e4)).toBe(24_000)
+  // The router's switch is priced as a cache read on the session's model.
+  expect(Math.round(summary.baseline * 1e4)).toBe(8_050)
   expect(summary.effortOnlyTurns).toBe(1)
   expect(summary.steadyTurns).toBe(2)
   const text = renderReport(summary, 'this session')
@@ -225,4 +227,28 @@ test('an undecided turn after a routed one is not logged as an effort change', a
   const usage = logLines(w).filter(line => line.kind === 'usage')
   expect(usage[1]?.effort).toBe('xhigh')
   expect(usage[1]?.effortChanged).toBe(false)
+})
+
+test('the guard counts every request of a turn reading the cache', () => {
+  const move = { from: 'claude-opus-5-5', to: 'sonnet', context: 100_000, warm: true, ttl: '1h' as const }
+  expect(cacheGuard({ ...move, recent: { output: 3_000, fresh: 3_000 } }).stay).toBe(true)
+  expect(cacheGuard({ ...move, recent: { output: 3_000, fresh: 3_000, requests: 10 } }).stay).toBe(false)
+})
+
+test('a small conversation is never held, even with short turns', () => {
+  const small = { from: 'claude-opus-5-5', to: 'sonnet', warm: true, ttl: '1h' as const, recent: { output: 100, fresh: 100 } }
+  expect(cacheGuard({ ...small, context: 15_000 }).stay).toBe(false)
+  // Above the floor the same short turns are held.
+  expect(cacheGuard({ ...small, context: 25_000 }).stay).toBe(true)
+})
+
+test('asking to think carefully never drops a critical turn below high', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await $.session.start(start)
+  const text = `Think carefully and ${THREAT.charAt(0).toLowerCase()}${THREAT.slice(1)}`
+  await submit($, text)
+  await $.turn.start({ text, turnId: 'T1' } as never)
+  await step($, 'T1', 0, 'claude-opus-5-5', 'medium')
+  expect(w.efforts).toEqual(['high'])
 })

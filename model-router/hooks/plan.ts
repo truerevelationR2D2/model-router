@@ -13,6 +13,12 @@ const isPlan = (value: string): value is Plan =>
 export const isSet = (value: unknown): boolean =>
   typeof value === 'string' && value !== '' && value !== '0'
 
+// A provider switch is on only when truthy, the way Claude Code reads it:
+// CLAUDE_CODE_USE_BEDROCK=false (or off, no) leaves the session on its
+// subscription.
+export const isOn = (value: unknown): boolean =>
+  typeof value === 'string' && /^(1|true|yes|on)$/i.test(value.trim())
+
 export const reasonOf = (error: unknown): string =>
   (error instanceof Error ? error.message : String(error)).slice(0, 80)
 
@@ -25,15 +31,11 @@ async function settingsBillApi($: EngineInterface): Promise<string | undefined> 
   const env = await $.settings.read({ key: 'env' })
   if (typeof env !== 'object' || env === null) return undefined
   const vars = env as Record<string, unknown>
-  const names = [
-    'ANTHROPIC_API_KEY',
-    'ANTHROPIC_AUTH_TOKEN',
-    'CLAUDE_CODE_USE_BEDROCK',
-    'CLAUDE_CODE_USE_VERTEX',
-    'CLAUDE_CODE_USE_FOUNDRY',
-  ]
+  const keys = ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN']
+  const switches = ['CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY']
+  const billed = keys.some(name => isSet(vars[name])) || switches.some(name => isOn(vars[name]))
 
-  return names.some(name => isSet(vars[name])) ? 'API billing in settings env' : undefined
+  return billed ? 'API billing in settings env' : undefined
 }
 
 // API billing is checked first, so a plan set by hand before a switch to an API
@@ -53,9 +55,9 @@ export async function detectPlan($: EngineInterface, setting: string): Promise<P
 
 async function apiBilling($: EngineInterface): Promise<PlanInfo | undefined> {
   const thirdParty =
-    isSet(await $.env.get('CLAUDE_CODE_USE_BEDROCK')) ||
-    isSet(await $.env.get('CLAUDE_CODE_USE_VERTEX')) ||
-    isSet(await $.env.get('CLAUDE_CODE_USE_FOUNDRY'))
+    isOn(await $.env.get('CLAUDE_CODE_USE_BEDROCK')) ||
+    isOn(await $.env.get('CLAUDE_CODE_USE_VERTEX')) ||
+    isOn(await $.env.get('CLAUDE_CODE_USE_FOUNDRY'))
   if (thirdParty) return { plan: 'api', source: 'third-party provider' }
 
   // Presence only: the values are never kept.

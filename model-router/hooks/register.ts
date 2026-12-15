@@ -83,8 +83,13 @@ type Router = {
   // Whether this turn has been held to the bounds yet: a turn the router did
   // not decide is checked once, at its first main request.
   turnBoundsChecked: boolean
-  // Whether the last finished main turn ran on a model the router set.
+  // Whether the router moved the last finished main turn off the session's model.
   lastTurnRouted: boolean
+  // Whether a main request has been seen on this session yet: the first one
+  // writes the prompt with nothing to read, which is a cold start, not a miss.
+  requested: boolean
+  // Main-loop requests made in the running turn, for the cache guard.
+  turnSteps: number
   // Cache misses seen on this turn's requests, written with its usage line.
   turnMisses: Miss[]
   // The model the prompt cache is on (the last main request's), what the last
@@ -175,8 +180,40 @@ const spendFable = (router: Router): void => {
   router.session = { ...router.session, fableTurns: router.session.fableTurns + 1 }
 }
 
-async function saveSession($: EngineInterface, router: Router): Promise<void> {
-  await $.state.set({ plugin: 'model-router', key: 'session' }, router.session)
+// Saving is best effort: a decision is applied whether or not it could be
+// stored, so a failing state store never lets a refused model through or
+// drops a limit. Only its survival across a reload is lost.
+export async function saveSession($: EngineInterface, router: Pick<Router, 'session'>): Promise<void> {
+  try {
+    await $.state.set({ plugin: 'model-router', key: 'session' }, router.session)
+  } catch (error) {
+    $.ui.log(`model-router: session not saved: ${reasonOf(error)}`, { to: 'debug' })
+  }
+}
+
+// What a session starts from. A new session on the same plugin object (after
+// /clear, say) has no stored values, and must not inherit the last one's
+// Fable count, mode or turn state.
+function resetSession(router: Router): void {
+  router.session = { mode: 'auto', pin: 'code', fableTurns: 0 }
+  router.state = {}
+  router.pending = []
+  router.turnModel = undefined
+  router.turnTier = undefined
+  router.turnBaseline = undefined
+  router.turnEffort = undefined
+  router.turnKeepEffort = false
+  router.turnBoundsChecked = false
+  router.turnMisses = []
+  router.cacheModel = undefined
+  router.lastTurnModel = undefined
+  router.lastTurnEffort = undefined
+  router.lastTurnRouted = false
+  router.requested = false
+  router.turnSteps = 0
+  router.recent = DEFAULT_RECENT
+  router.seen = { steps: 0, completes: 0, spawns: 0, effortSteps: 0 }
+  router.modelCaches = {}
 }
 
 // `detail` goes to the decision file only, never to the session log.
@@ -187,7 +224,11 @@ async function record(
   detail: SpawnDetail = {},
 ): Promise<void> {
   router.log = withDecision(router.log, decision)
-  await saveLog($, router.log)
+  try {
+    await saveLog($, router.log)
+  } catch (error) {
+    $.ui.log(`model-router: session log not saved: ${reasonOf(error)}`, { to: 'debug' })
+  }
   await writeDecision($, router.file, decision, detail)
 }
 
@@ -233,6 +274,9 @@ async function statusText($: EngineInterface, router: Router): Promise<string> {
 // here never touches the request.
 async function noteMiss($: EngineInterface, router: Router, usage: TurnUsage | null): Promise<void> {
   if (usage === null) return
+  const first = !router.requested
+  router.requested = true
+  if (first) return
   try {
     const causes = missOf(usage, undefined) === undefined ? undefined : (await $.session.usage()).promptCache?.lastMissCauses
     const miss = missOf(usage, causes)
@@ -339,7 +383,15 @@ async function routePrompt(
   router.state = settled.state
 
   const { budget, contextTokens, cacheWarm, cacheTtl } = await readUsage($)
-  const wanted = modelFor(settled.tier, gateFor(router, budget), contextTokens)
+  // The guard prices the move that will really happen: inside the bounds,
+  // and off Haiku when the conversation is too large for it.
+  const picked = modelFor(settled.tier, gateFor(router, budget), contextTokens)
+  const bounded = clampModel(picked.model, router.bounds)
+  const fitted = fitHaiku(bounded.model, contextTokens)
+  const wanted = {
+    model: fitted.model,
+    note: [picked.note, bounded.note, fitted.note].filter(note => note !== undefined).join('; ') || undefined,
+  }
   const now = await $.clock.now()
   const held = router.modelCaches[familyOf(wanted.model) ?? wanted.model]
   const targetCached = held !== undefined && now - held.at < TTL_MS[cacheTtl ?? '5m'] ? held.context : 0
@@ -357,8 +409,11 @@ async function routePrompt(
           ttl: cacheTtl,
           targetCached,
         })
+  // A held turn is recorded by its family, like every other decision.
   const choice =
-    hold.stay && router.cacheModel !== undefined ? { model: router.cacheModel, note: hold.note } : wanted
+    hold.stay && router.cacheModel !== undefined
+      ? { model: familyOf(router.cacheModel) ?? router.cacheModel, note: hold.note }
+      : wanted
   const reason = choice.note ? `${settled.reason}; ${choice.note}` : settled.reason
 
   return { text, tier: settled.tier, model: choice.model, reason, during, keepEffort: asksForDeepThought(text) }
@@ -400,6 +455,7 @@ async function startTurn($: EngineInterface, router: Router, text: string): Prom
   router.turnKeepEffort = false
   router.turnBoundsChecked = false
   router.turnMisses = []
+  router.turnSteps = 0
   const taken = takePending(router, text)
   if (taken === undefined || router.session.mode === 'off') {
     router.turnModel = undefined
@@ -549,6 +605,8 @@ export const register: Register = (on, options) => {
     turnKeepEffort: false,
     turnBoundsChecked: false,
     lastTurnRouted: false,
+    requested: false,
+    turnSteps: 0,
     turnMisses: [],
     recent: DEFAULT_RECENT,
     agentsFailed: [],
@@ -568,9 +626,19 @@ export const register: Register = (on, options) => {
   // Also runs after a hot reload: the session values come back from the host.
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    const { value } = await $.state.get({ plugin: 'model-router', key: 'session' })
-    if (isSession(value)) router.session = value
-    router.log = await loadLog($)
+    // A failed read is a session with nothing stored: setup goes on, so the
+    // command, agents and plan are there for /router doctor to report from.
+    const stored = await $.state
+      .get({ plugin: 'model-router', key: 'session' })
+      .then(({ value }) => value)
+      .catch((error: unknown) => {
+        $.ui.log(`model-router: session not read: ${reasonOf(error)}`, { to: 'debug' })
+
+        return undefined
+      })
+    if (isSession(stored)) router.session = stored
+    else resetSession(router)
+    router.log = await loadLog($).catch(() => emptyLog())
     await openDecisionFile($, router.file)
     router.plan = await detectPlan($, router.planSetting)
     await registerAgents($, router)
@@ -611,6 +679,8 @@ export const register: Register = (on, options) => {
       } catch (error) {
         router.turnModel = undefined
         router.turnTier = undefined
+        // Still held to the bounds at its first request.
+        router.turnBoundsChecked = false
         $.ui.log(`model-router: turn not routed: ${reasonOf(error)}`, { to: 'debug' })
       }
     }
@@ -624,16 +694,34 @@ export const register: Register = (on, options) => {
   on('turn.step', async function* ($, e, next) {
     const isMain = e.agentId === undefined
     if (isMain) {
+      router.turnSteps += 1
       router.turnBaseline ??= e.model
       router.seen = {
         ...router.seen,
         steps: router.seen.steps + 1,
-        effortSteps: router.seen.effortSteps + (e.effort === undefined ? 0 : 1),
+        // Only a named level can be routed; an integer budget can't.
+        effortSteps: router.seen.effortSteps + (typeof e.effort === 'string' ? 1 : 0),
       }
     }
     if (isMain && !router.turnBoundsChecked && router.session.mode !== 'off') {
       router.turnBoundsChecked = true
       await holdUnrouted($, router, e.model)
+    }
+    // A Haiku turn whose conversation grows past Haiku's window mid-turn (a
+    // large file read, say) moves to the next model for the rest of the turn.
+    const onHaiku = router.turnModel
+    if (isMain && router.session.mode !== 'off' && onHaiku !== undefined && isFamily(onHaiku, 'haiku')) {
+      const fit = fitHaiku(onHaiku, (await readUsage($)).contextTokens)
+      if (fit.note !== undefined) {
+        router.turnModel = fit.model
+        await record($, router, {
+          at: await $.clock.now(),
+          who: 'turn',
+          tier: router.turnTier ?? 'capped',
+          model: fit.model,
+          reason: `mid-turn: ${fit.note}`,
+        })
+      }
     }
     const model = router.turnModel
     const skip = !isMain || router.session.mode === 'off' || model === undefined
@@ -653,7 +741,9 @@ export const register: Register = (on, options) => {
     const swap = !isFamily(e.model, model)
     router.cacheModel = swap ? model : e.model
     const level =
-      router.routeEffort && !router.turnKeepEffort && router.turnTier !== undefined
+      // Asking for deep thought lifts the caps but never drops a critical
+      // turn below its floor.
+      router.routeEffort && router.turnTier !== undefined && (!router.turnKeepEffort || router.turnTier === 'critical')
         ? effortFor(router.turnTier, e.effort)
         : undefined
     router.turnEffort = level ?? (typeof e.effort === 'string' ? e.effort : undefined)
@@ -676,6 +766,10 @@ export const register: Register = (on, options) => {
     if (e.agentId === undefined && e.usage !== undefined) {
       try {
         const usage = e.usage
+        // The router moved this turn when it ran on a model it set, other than
+        // the one the session had the turn on.
+        const moved =
+          router.turnModel !== undefined && !isFamily(usage.model, familyOf(router.turnBaseline ?? usage.model) ?? usage.model)
         const written = usage.cache_creation_input_tokens
         const hour = usage.ephemeral_1h_input_tokens ?? 0
         await writeUsage($, router.file, {
@@ -685,6 +779,7 @@ export const register: Register = (on, options) => {
           baseline: router.turnBaseline ?? usage.model,
           routed: router.turnModel !== undefined,
           prevRouted: router.lastTurnRouted,
+          routerSwitch: moved || router.lastTurnRouted,
           effort: router.turnEffort,
           switched: router.lastTurnModel !== undefined && !isFamily(usage.model, router.lastTurnModel),
           effortChanged:
@@ -700,8 +795,8 @@ export const register: Register = (on, options) => {
         })
         router.lastTurnModel = usage.model
         router.lastTurnEffort = router.turnEffort
-        router.lastTurnRouted = router.turnModel !== undefined
-        router.recent = { output: usage.output_tokens, fresh: usage.input_tokens }
+        router.lastTurnRouted = moved
+        router.recent = { output: usage.output_tokens, fresh: usage.input_tokens, requests: Math.max(1, router.turnSteps) }
         const { contextTokens } = await readUsage($)
         if (contextTokens !== undefined) {
           router.modelCaches = {

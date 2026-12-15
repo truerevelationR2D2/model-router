@@ -32,6 +32,9 @@ export type World = {
   missCauses?: PromptCacheMissCause[]
   // Environment variables beyond the profile folder.
   env?: Record<string, string>
+  // Set (to false) to watch the session value; once true the host has no
+  // stored session, as at the start of a new one.
+  noSession?: boolean
 }
 
 export const account = (organizationType: string, organizationRateLimitTier = '') =>
@@ -65,6 +68,9 @@ export function engine(on: On, w: World) {
   mock.env(on, { USERPROFILE: 'C:/Users/test', ...w.env })
   const clock = mock.clock(on, { now: 1_000 })
   on('settings.read', () => ({ value: w.settings ?? {} }))
+  if (w.noSession !== undefined) {
+    on('state.get', async (_, e, next) => (w.noSession === true && e.key === 'session' ? { value: { value: undefined, version: 0 } } : await next(e)))
+  }
   // The engine hands paths over in the platform's own spelling (backslashes on
   // Windows); files are kept under one spelling so a reload finds its file.
   const norm = (path: string) => path.replace(/\\/g, '/')

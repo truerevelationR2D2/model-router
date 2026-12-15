@@ -204,3 +204,17 @@ test('a surface word in a design request does not demote it', () => {
   expect(tierOf('Draft the threat model for the template engine, including injection through log formatting')).toBe('critical')
   expect(tierOf('Fix the wording of the decision section in ADR-7')).toBe('code')
 })
+
+test('key material and certificates are never answered below Opus', () => {
+  expect(tierOf('the private key is committed to the repo')).toBe('code')
+  expect(tierOf('show me the private key')).toBe('code')
+  expect(tierOf('where is the api key')).toBe('code')
+  expect(tierOf('our ssh key was leaked')).toBe('code')
+  expect(tierOf('the TLS certificate expired, renew it')).toBe('code')
+})
+
+test('critical work is not demoted by a surface word it only mentions', () => {
+  expect(tierOf('Write the threat model for the log formatting service')).toBe('critical')
+  expect(tierOf('Do a security review of the markdown formatting library')).toBe('critical')
+  expect(tierOf('Fix the typo in the threat model')).toBe('code')
+})

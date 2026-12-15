@@ -93,3 +93,41 @@ test('an open error points at the session state, not folder permissions', () => 
   expect(check?.status).toBe('fail')
   expect(check?.fix).toMatch(/session state/)
 })
+
+test('before the first reply the cache guard has no warning', () => {
+  const fresh = { ...healthy, usage: {}, seen: { steps: 0, completes: 0, spawns: 0, effortSteps: 0 }, decisions: 0 }
+  expect(statusOf(fresh, 'Cache guard')).toBe('info')
+})
+
+test('unreadable settings point at the settings file, not the plan option', () => {
+  const check = runChecks({ ...healthy, plan: { plan: 'unknown', source: 'settings unreadable (bad JSON)' } }).find(c => c.name === 'Plan')
+  expect(check?.fix).toMatch(/settings\.json/)
+})
+
+test('integer thinking budgets are not counted as effort levels', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await $.session.start(start)
+  await submit($, 'thanks')
+  await $.turn.start({ text: 'thanks', turnId: 'T1' } as never)
+  await step($, 'T1', 0, 'claude-opus-5-5', 12_000)
+  const { text } = await $.command.run({
+    command: 'router',
+    args: 'doctor',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 80 },
+  })
+  expect(text).toMatch(/\[WARN\] Effort routing/)
+})
+
+test('a provider switch set to false leaves the subscription plan', async ($, on) => {
+  engine(on, world({ env: { CLAUDE_CODE_USE_BEDROCK: 'false' } }))
+  await $.session.start(start)
+  const { text } = await $.command.run({
+    command: 'router',
+    args: 'doctor',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 80 },
+  })
+  expect(text).toMatch(/\[ok\] Plan: max5x/)
+})

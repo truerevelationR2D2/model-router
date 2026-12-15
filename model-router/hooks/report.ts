@@ -111,13 +111,19 @@ const addMiss = (row: MissRow | undefined, cost: number): MissRow => ({
 const strings = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item !== '') : []
 
-// The misses a usage line carries. One is the router's when the turn switched
-// model with the router on either side of the switch (it moved this turn, or
-// moved the last one and this one returns), and the engine blames the model
-// change (or could not say).
+// Whether the router caused this turn's model switch: it moved this turn off
+// the session's model, or moved the last one and this one returns. A switch
+// the person made (/model) or a fallback is not the router's. Lines written
+// before 0.5.4 carry no such field and fall back to the routed flags.
+const routerSwitched = (line: Record<string, unknown>): boolean =>
+  line.switched === true &&
+  (typeof line.routerSwitch === 'boolean' ? line.routerSwitch : line.routed === true || line.prevRouted === true)
+
+// The misses a usage line carries. One is the router's when the router caused
+// the switch and the engine blames the model change (or could not say).
 function missesOf(line: Record<string, unknown>, model: string): MissEntry[] {
   if (!Array.isArray(line.misses)) return []
-  const routerMoved = (line.routed === true || line.prevRouted === true) && line.switched === true
+  const routerMoved = routerSwitched(line)
 
   return line.misses
     .filter((raw): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null)
@@ -149,12 +155,30 @@ function entryOf(line: Record<string, unknown>): Entry | undefined {
     const tokens = tokensOf(line)
     const written = tokens.cacheWrite5m + tokens.cacheWrite1h
     const change = changeOf(line)
-    // On the starting model the conversation would have been read from its
-    // cache, not written again; a turn that began on another model is priced so.
-    const stayed =
-      change === 'model' ? { ...tokens, cacheRead: tokens.cacheRead + written, cacheWrite5m: 0, cacheWrite1h: 0 } : tokens
+    const misses = missesOf(line, model)
+    // The rewrite is what the missed requests wrote; the turn's other writes
+    // (new tool output) would have been written on any model. A line with no
+    // recorded miss counts all of its writes, as before 0.5.0.
+    const missed = Array.isArray(line.misses)
+      ? line.misses
+          .filter((raw): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null)
+          .reduce<{ m5: number; h1: number }>((sum, raw) => ({ m5: sum.m5 + count(raw.written5m), h1: sum.h1 + count(raw.written1h) }), { m5: 0, h1: 0 })
+      : { m5: 0, h1: 0 }
+    const known = missed.m5 + missed.h1 > 0
+    const re5m = known ? Math.min(tokens.cacheWrite5m, missed.m5) : tokens.cacheWrite5m
+    const re1h = known ? Math.min(tokens.cacheWrite1h, missed.h1) : tokens.cacheWrite1h
+    const reread = {
+      ...tokens,
+      cacheRead: tokens.cacheRead + re5m + re1h,
+      cacheWrite5m: tokens.cacheWrite5m - re5m,
+      cacheWrite1h: tokens.cacheWrite1h - re1h,
+    }
     const actual = costOf(tokens, model)
-    const readOnly = costOf(stayed, model)
+    const readOnly = costOf(reread, model)
+    // On the starting model the conversation would have been read from its
+    // cache, not written again, when the router made the switch. A switch the
+    // person made would have rewritten it anyway, so its baseline keeps it.
+    const baselineTokens = change === 'model' && routerSwitched(line) ? reread : tokens
 
     return {
       kind: 'turn',
@@ -162,14 +186,15 @@ function entryOf(line: Record<string, unknown>): Entry | undefined {
       effort: text(line.effort) ?? 'default',
       routed: line.routed === true,
       actual,
-      baseline: costOf(stayed, text(line.baseline) ?? model),
+      baseline: costOf(baselineTokens, text(line.baseline) ?? model),
       change,
       rewrite: change === 'model' && actual !== undefined && readOnly !== undefined ? actual - readOnly : 0,
       written,
-      misses: missesOf(line, model),
+      misses,
     }
   }
-  const asked = text(line.asked)
+  // A generic spawn that named no model would have run on its parent's.
+  const asked = text(line.asked) ?? text(line.parent)
   const ran = text(line.model)
   if (line.who !== 'subagent' || line.tier === 'kept' || asked === undefined || ran === undefined) return undefined
   const from = familyOf(asked) ?? asked
@@ -216,8 +241,10 @@ function mergeMiss(totals: MissTotals, miss: MissEntry): MissTotals {
   return {
     routerMisses: miss.byRouter ? addMiss(totals.routerMisses, miss.cost) : totals.routerMisses,
     otherMisses: miss.byRouter ? totals.otherMisses : addMiss(totals.otherMisses, miss.cost),
+    // A miss with several causes is split between them, so the rows add up
+    // to the misses' total.
     missCauses: miss.causes.reduce(
-      (causes, cause) => ({ ...causes, [cause]: addMiss(causes[cause], miss.cost) }),
+      (causes, cause) => ({ ...causes, [cause]: addMiss(causes[cause], miss.cost / miss.causes.length) }),
       totals.missCauses,
     ),
   }
@@ -252,7 +279,8 @@ export const newestFiles = <T extends { name: string; mtimeMs?: number }>(entrie
     .sort((a, b) => (a.mtimeMs ?? 0) - (b.mtimeMs ?? 0) || a.name.localeCompare(b.name))
     .slice(-FILES_MAX)
 
-const money = (dollars: number): string => `$${(Math.round(dollars * CENTS) / CENTS).toFixed(DECIMALS)}`
+const money = (dollars: number): string =>
+  `${dollars < 0 ? '-' : ''}$${(Math.round(Math.abs(dollars) * CENTS) / CENTS).toFixed(DECIMALS)}`
 
 const listOf = (record: Record<string, number>): string =>
   Object.entries(record)
@@ -277,7 +305,7 @@ export function renderReport(summary: Summary, scope: string): string {
       ? ['Cache misses: none recorded. Requests that write the conversation again are counted from version 0.5.0.']
       : [
           `Cache misses: ${missCount} request(s) wrote the conversation again. From the router's model moves: ${summary.routerMisses.count} (about ${money(summary.routerMisses.cost)}); from anything else: ${summary.otherMisses.count} (about ${money(summary.otherMisses.cost)}).`,
-          `Miss causes as the engine names them: ${Object.entries(summary.missCauses)
+          `Miss causes as the engine names them (a request with several causes is shared between them): ${Object.entries(summary.missCauses)
             .sort((a, b) => b[1].cost - a[1].cost)
             .map(([cause, row]) => `${cause} ${row.count} (${money(row.cost)})`)
             .join(', ')}`,

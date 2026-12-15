@@ -159,6 +159,9 @@ const CODE: readonly Rule[] = [
   // Security is a floor: anything naming it is never answered below Opus.
   // "author" and "how many tokens did that use" are not security work.
   [/\b(security|auth|authn|authz|authenticat\w*|authori[sz]\w*|oauth|oidc|saml|sso|mfa|secrets?|credentials?|passwords?|permissions?|vulnerab\w*|cve-\d+|injection|xss|csrf)\b/i, 'security-sensitive'],
+  // Key material and certificates are secrets too: "the private key is
+  // committed" and "show me the private key" are never answered below Opus.
+  [/\b(private|public|ssh|api|signing|access|secret|encryption|gpg|pgp|deploy|master|root) keys?\b|\bkey ?(pairs?|stores?|chains?)\b|\bcertificates?\b|\bcerts?\b|\bid_(rsa|ed25519|ecdsa)\b|\.pem\b|(?<![\w.])\.env\b/i, 'security-sensitive'],
   [/\b(access|auth|bearer|refresh|api|session|csrf|jwt|id) tokens?\b|\btokens? (leak\w*|theft|storage|rotation|expir\w*|validation|signing)\b|\bjwts?\b/i, 'security-sensitive'],
 ]
 
@@ -207,9 +210,11 @@ export function classify(input: string): Verdict {
   const strong = firstRule(CRITICAL, prose)
   const topic = firstRule(CRITICAL_TOPICS, prose)
   const hasIntent = DESIGN_INTENT.test(withoutTopics(prose))
-  // A surface word in a design request ("including injection through log
-  // formatting") is part of the subject, not the task.
-  const surface = SURFACE_FIX.test(prose) || (SURFACE_EDIT.test(prose) && !hasIntent)
+  // Only an explicit edit ("fix the typo", "correct the wording") makes a
+  // surface edit. A surface word anywhere else ("the log formatting
+  // service") is part of the subject, so critical work is never demoted by
+  // the words it happens to mention: when in doubt the turn stays up.
+  const surface = SURFACE_FIX.test(prose)
   const critical = surface
     ? undefined
     : ((SECURITY_PACKAGE.test(text) ? 'security package' : undefined) ??
@@ -346,9 +351,9 @@ export function modelFor(
   return { model: MODELS[tier] }
 }
 
-// A turn held to Haiku by maxTier still has to fit Haiku's window: past the
-// cap (or at an unknown size) the request would fail outright, so the cap is
-// waived for that turn and the next model up is used.
+// A turn on Haiku has to fit Haiku's window, whatever put it there (the
+// classifier or maxTier): past the cap, or at an unknown size, the request
+// would fail outright, so the next model up is used instead.
 export function fitHaiku(
   model: string,
   contextTokens: number | undefined,
@@ -356,7 +361,7 @@ export function fitHaiku(
   if (!isFamily(model, 'haiku')) return { model }
   if (contextTokens !== undefined && contextTokens <= HAIKU_CONTEXT_CAP) return { model }
 
-  return { model: MODELS.standard, note: 'maxTier haiku waived: context too large or unknown for Haiku' }
+  return { model: MODELS.standard, note: 'kept off Haiku: context too large or unknown for it' }
 }
 
 // The request names a full id (`claude-opus-5-5`) or an alias (`opus`).

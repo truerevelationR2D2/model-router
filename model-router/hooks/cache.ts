@@ -5,9 +5,11 @@
 // only when the saving over the next few turns covers it, or when the cache
 // is cold anyway and the rewrite would happen regardless.
 
-import { familyOf, RATES } from './prices'
+import { familyOf, RATES, WRITE_FACTOR } from './prices'
 
-export type Recent = { output: number; fresh: number }
+// What a recent turn added, and how many model requests it made: each
+// request of a tool-use loop reads the whole cached conversation again.
+export type Recent = { output: number; fresh: number; requests?: number }
 
 export type Guard = { stay: boolean; note?: string }
 
@@ -17,9 +19,6 @@ export const CACHE_GUARD_MIN_TOKENS = 20_000
 // How many turns the cheaper model is expected to stay in use. The router
 // moves down only after several lower-tier prompts, so a few is fair.
 const HORIZON_TURNS = 3
-// A cache write costs this many times the input rate, by how long it lives.
-// Claude Code writes one-hour entries; measured 2026-12-15 (cache-exp A1..A8).
-const WRITE_FACTOR = { '5m': 1.25, '1h': 2 } as const
 const TOKENS_PER_RATE = 1_000_000
 const CENTS = 100
 
@@ -59,7 +58,7 @@ export function cacheGuard(request: {
   const rewrite =
     (unwritten * now.input * WRITE_FACTOR[ttl] + targetCached * now.read - context * was.read) / TOKENS_PER_RATE
   const perTurn =
-    (context * (was.read - now.read) + recent.fresh * (was.input - now.input) + recent.output * (was.output - now.output)) /
+    (context * (was.read - now.read) * Math.max(1, recent.requests ?? 1) + recent.fresh * (was.input - now.input) + recent.output * (was.output - now.output)) /
     TOKENS_PER_RATE
   const saving = perTurn * HORIZON_TURNS
   if (saving >= rewrite) return { stay: false }
