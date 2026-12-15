@@ -10,6 +10,7 @@ import { agentSpecs, ARCHITECT_TYPE } from './agents'
 import { cacheGuard, DEFAULT_RECENT } from './cache'
 import type { Recent } from './cache'
 import { familyOf } from './prices'
+import { runChecks, renderChecks } from './doctor'
 import { asksForDeepThought, effortFor } from './effort'
 import {
   emptyLog,
@@ -79,6 +80,10 @@ type Router = {
   lastTurnModel?: string
   lastTurnEffort?: string
   recent: Recent
+  // Agents that failed to register, and how much has gone through each hook
+  // this session, for /router doctor.
+  agentsFailed: string[]
+  seen: { steps: number; completes: number; spawns: number; effortSteps: number }
   // Per model family: when this session last finished a turn on it and how
   // big the conversation was then, so a move back to a model whose cache is
   // still warm is priced at the new part only.
@@ -204,6 +209,31 @@ async function statusText($: EngineInterface, router: Router): Promise<string> {
   ].join('\n')
 }
 
+// What the router can see about itself, as checks with a fix for each problem.
+async function doctorText($: EngineInterface, router: Router): Promise<string> {
+  const { budget, contextTokens, cacheWarm } = await readUsage($)
+  const { file } = router
+
+  return renderChecks(
+    runChecks({
+      plan: router.plan,
+      mode: router.session.mode,
+      routeEffort: router.routeEffort,
+      usage: { fiveHour: budget.fiveHour, sevenDay: budget.sevenDay, contextTokens, cacheWarm },
+      file: {
+        path: file.path,
+        openError: file.openError,
+        writeFailures: file.writeFailures,
+        lastWriteError: file.lastWriteError,
+        waiting: file.pending.length,
+      },
+      agentsFailed: router.agentsFailed,
+      seen: router.seen,
+      decisions: Object.values(router.log.counts).reduce((sum, n) => sum + n, 0),
+    }),
+  )
+}
+
 // The savings report: this session's decision file, or with `all` every file
 // in its folder. Waits for lines still being written first.
 async function reportText($: EngineInterface, router: Router, all: boolean): Promise<string> {
@@ -236,8 +266,10 @@ async function reportText($: EngineInterface, router: Router, all: boolean): Pro
 // spawn to Opus while the gate is closed.
 async function registerAgents($: EngineInterface, router: Router): Promise<void> {
   router.architectModel = includesFable(router.plan.plan) ? 'fable' : 'opus'
+  router.agentsFailed = []
   for (const spec of agentSpecs(router.architectModel)) {
     await $.agent.register(spec).catch(error => {
+      router.agentsFailed = [...router.agentsFailed, spec.name]
       $.ui.log(`model-router: agent ${spec.name} not registered: ${reasonOf(error)}`, {
         to: 'debug',
       })
@@ -421,6 +453,8 @@ export const register: Register = (on, options) => {
     pending: [],
     turnKeepEffort: false,
     recent: DEFAULT_RECENT,
+    agentsFailed: [],
+    seen: { steps: 0, completes: 0, spawns: 0, effortSteps: 0 },
     modelCaches: {},
     architectModel: 'opus',
     routeEffort: options.routeEffort !== false,
@@ -440,7 +474,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: 'router',
       description:
-        'Model router: status | report [all] | auto | off | pin <quick|standard|code|critical> | plan',
+        'Model router: status | doctor | report [all] | auto | off | pin <quick|standard|code|critical> | plan',
     })
     $.ui.status(`router: ${router.session.mode === 'off' ? 'off' : router.plan.plan}`)
 
@@ -486,7 +520,14 @@ export const register: Register = (on, options) => {
   // effort is moved the same way, a step at a time (a rewrite lasts one step).
   on('turn.step', async function* ($, e, next) {
     const isMain = e.agentId === undefined
-    if (isMain) router.turnBaseline ??= e.model
+    if (isMain) {
+      router.turnBaseline ??= e.model
+      router.seen = {
+        ...router.seen,
+        steps: router.seen.steps + 1,
+        effortSteps: router.seen.effortSteps + (e.effort === undefined ? 0 : 1),
+      }
+    }
     const model = router.turnModel
     const skip = !isMain || router.session.mode === 'off' || model === undefined
     if (isMain && skip) router.cacheModel = e.model
@@ -513,6 +554,7 @@ export const register: Register = (on, options) => {
   // touches the turn.
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
+    if (e.agentId === undefined) router.seen = { ...router.seen, completes: router.seen.completes + 1 }
     if (e.agentId === undefined && e.usage !== undefined) {
       try {
         const usage = e.usage
@@ -555,6 +597,7 @@ export const register: Register = (on, options) => {
   // never a way past the plan, the ceilings or the limit. A hook that throws
   // here is skipped by the engine and the spawn starts as asked.
   on('agent.spawn', async ($, e, next) => {
+    router.seen = { ...router.seen, spawns: router.seen.spawns + 1 }
     const detail: SpawnDetail = {
       type: e.subagentType,
       asked: e.model,
@@ -670,9 +713,10 @@ export const register: Register = (on, options) => {
 
       return { text: `Plan: ${router.plan.plan} (${router.plan.source}); architect on ${router.architectModel}.` }
     }
+    if (verb === 'doctor') return { text: await doctorText($, router) }
     if (verb === 'report') return { text: await reportText($, router, arg === 'all') }
     if (verb !== 'status' && verb !== '') {
-      return { text: `Unknown /router command "${verb.slice(0, 20)}". Use status, report [all], auto, off, pin <tier> or plan.` }
+      return { text: `Unknown /router command "${verb.slice(0, 20)}". Use status, doctor, report [all], auto, off, pin <tier> or plan.` }
     }
 
     return { text: await statusText($, router) }

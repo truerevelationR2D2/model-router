@@ -53,6 +53,7 @@ Effort changes do not break the cache. Measured on 2026-12-15 with a 138K-token 
 - `/router off`: turns routing off.
 - `/router pin <quick|standard|code|critical>`: holds every turn on one tier, and leaves subagents set to Opus on Opus. Subagents that name no model are still routed by their task.
 - `/router plan`: detects the plan again.
+- `/router doctor`: checks the router's own setup and says how to fix each problem: the plan reading, mode, usage and cache readings, the decision file, agent registration, whether the hooks are being reached and whether requests carry an effort level. Run it first when something seems off.
 - `/router report [all]`: estimated cost of this session's turns (or the last 60 sessions with `all`) against the same tokens on the model each turn started on. It counts the cache rewrites that model switches caused, shows the effort sent, and lists the subagents that were moved. Prices are list-price estimates in `hooks/prices.ts`, main-session tokens only.
 
 Choosing a model yourself turns the router off until `/router auto`. That covers `/model <name>`, the model picker, the `/config` Model row and the SDK. A pin applies from the next turn. The mode, the pin and the session's Fable count survive a plugin reload. With the router off, a subagent asking for Fable still goes through the Fable gate.
