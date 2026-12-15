@@ -3,7 +3,7 @@
 
 import { mock } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { On, PromptCacheMissCause } from 'claude-code'
 
 export type Limits = { kind: string; percentUsed: number }[]
 
@@ -29,7 +29,7 @@ export type World = {
   // What each request reports reading and writing, and the engine's causes
   // for the latest cache miss.
   stepCache?: { read: number; write: number; hour?: number }
-  missCauses?: string[]
+  missCauses?: PromptCacheMissCause[]
   // Environment variables beyond the profile folder.
   env?: Record<string, string>
 }

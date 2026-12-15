@@ -399,7 +399,7 @@ export function clampModel(model: string, bounds: Bounds): { model: string; note
   const floor = bounds.min === undefined ? rank : Math.max(rank, rankOf(bounds.min))
   const held = bounds.max === undefined ? floor : Math.min(floor, rankOf(bounds.max))
   if (held === rank) return { model }
-  const level = LEVELS[held]
+  const level = LEVELS[held] ?? model
   const which = held < rank ? `maxTier ${bounds.max}` : `minTier ${bounds.min}`
 
   return { model: level, note: `held to ${which}` }
