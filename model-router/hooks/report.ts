@@ -1,0 +1,230 @@
+// The savings report, free of `$`: reads decision-file lines and works out
+// what the main-session turns cost on the models they ran on, and what the
+// same tokens would have cost on the model the session started each turn on.
+
+import { costOf, familyOf } from './prices'
+import type { Tokens } from './prices'
+
+type ModelRow = { turns: number; cost: number }
+
+export type Summary = {
+  files: number
+  turns: number
+  routedTurns: number
+  actual: number
+  baseline: number
+  // Turns on a model with no known rate, left out of the money figures.
+  unpriced: number
+  byModel: Record<string, ModelRow>
+  efforts: Record<string, number>
+  // Turns that began on another model than the turn before, and what writing
+  // the conversation again cost them beyond reading it from the cache.
+  switchedTurns: number
+  rewriteCost: number
+  // Cache tokens written per turn when only the effort changed, and on turns
+  // that changed nothing: a large gap would mean effort changes break the cache.
+  effortOnlyTurns: number
+  effortOnlyWrite: number
+  steadyTurns: number
+  steadyWrite: number
+  // "asked -> ran on": subagents the router moved, with how many.
+  moves: Record<string, number>
+}
+
+// One line of a decision file, reduced to what the report counts.
+type Entry =
+  | {
+      kind: 'turn'
+      family: string
+      effort: string
+      routed: boolean
+      actual?: number
+      baseline?: number
+      // 'model' or 'effort' when that changed since the turn before.
+      change?: 'model' | 'effort'
+      rewrite: number
+      written: number
+    }
+  | { kind: 'move'; key: string }
+
+const FILES_MAX = 60
+const PERCENT = 100
+const CENTS = 100
+const DECIMALS = 2
+
+export const emptySummary = (): Summary => ({
+  files: 0,
+  turns: 0,
+  routedTurns: 0,
+  actual: 0,
+  baseline: 0,
+  unpriced: 0,
+  byModel: {},
+  efforts: {},
+  switchedTurns: 0,
+  rewriteCost: 0,
+  effortOnlyTurns: 0,
+  effortOnlyWrite: 0,
+  steadyTurns: 0,
+  steadyWrite: 0,
+  moves: {},
+})
+
+const count = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0
+
+const text = (value: unknown): string | undefined =>
+  typeof value === 'string' && value !== '' ? value : undefined
+
+const tokensOf = (line: Record<string, unknown>): Tokens => ({
+  input: count(line.input),
+  output: count(line.output),
+  cacheRead: count(line.cacheRead),
+  cacheWrite5m: count(line.cacheWrite5m),
+  cacheWrite1h: count(line.cacheWrite1h),
+})
+
+const bump = (record: Record<string, number>, key: string): Record<string, number> => ({
+  ...record,
+  [key]: (record[key] ?? 0) + 1,
+})
+
+const changeOf = (line: Record<string, unknown>): 'model' | 'effort' | undefined => {
+  if (line.switched === true) return 'model'
+
+  return line.effortChanged === true ? 'effort' : undefined
+}
+
+// A usage line is a turn; a subagent line that names the model asked for and
+// ran on another is a move. Anything else says nothing to the report.
+function entryOf(line: Record<string, unknown>): Entry | undefined {
+  if (line.kind === 'usage') {
+    const model = text(line.model)
+    if (model === undefined) return undefined
+    const tokens = tokensOf(line)
+    const written = tokens.cacheWrite5m + tokens.cacheWrite1h
+    const change = changeOf(line)
+    // On the starting model the conversation would have been read from its
+    // cache, not written again; a turn that began on another model is priced so.
+    const stayed =
+      change === 'model' ? { ...tokens, cacheRead: tokens.cacheRead + written, cacheWrite5m: 0, cacheWrite1h: 0 } : tokens
+    const actual = costOf(tokens, model)
+    const readOnly = costOf(stayed, model)
+
+    return {
+      kind: 'turn',
+      family: familyOf(model) ?? model,
+      effort: text(line.effort) ?? 'default',
+      routed: line.routed === true,
+      actual,
+      baseline: costOf(stayed, text(line.baseline) ?? model),
+      change,
+      rewrite: change === 'model' && actual !== undefined && readOnly !== undefined ? actual - readOnly : 0,
+      written,
+    }
+  }
+  const asked = text(line.asked)
+  const ran = text(line.model)
+  if (line.who !== 'subagent' || line.tier === 'kept' || asked === undefined || ran === undefined) return undefined
+  const from = familyOf(asked) ?? asked
+  const to = familyOf(ran) ?? ran
+  // Staying on the family asked for is a decision, not a move.
+
+  return from === to ? undefined : { kind: 'move', key: `${from} -> ${to}` }
+}
+
+function merge(summary: Summary, entry: Entry): Summary {
+  if (entry.kind === 'move') return { ...summary, moves: bump(summary.moves, entry.key) }
+  const row = summary.byModel[entry.family] ?? { turns: 0, cost: 0 }
+  const priced = entry.actual !== undefined && entry.baseline !== undefined
+
+  return {
+    ...summary,
+    turns: summary.turns + 1,
+    routedTurns: summary.routedTurns + (entry.routed ? 1 : 0),
+    actual: summary.actual + (priced ? (entry.actual ?? 0) : 0),
+    baseline: summary.baseline + (priced ? (entry.baseline ?? 0) : 0),
+    unpriced: summary.unpriced + (priced ? 0 : 1),
+    byModel: {
+      ...summary.byModel,
+      [entry.family]: { turns: row.turns + 1, cost: row.cost + (priced ? (entry.actual ?? 0) : 0) },
+    },
+    efforts: bump(summary.efforts, entry.effort),
+    switchedTurns: summary.switchedTurns + (entry.change === 'model' ? 1 : 0),
+    rewriteCost: summary.rewriteCost + entry.rewrite,
+    effortOnlyTurns: summary.effortOnlyTurns + (entry.change === 'effort' ? 1 : 0),
+    effortOnlyWrite: summary.effortOnlyWrite + (entry.change === 'effort' ? entry.written : 0),
+    steadyTurns: summary.steadyTurns + (entry.change === undefined ? 1 : 0),
+    steadyWrite: summary.steadyWrite + (entry.change === undefined ? entry.written : 0),
+  }
+}
+
+// A line that is not JSON (a torn write, a foreign line) is skipped.
+function parseLine(raw: string): Record<string, unknown>[] {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+
+    return typeof parsed === 'object' && parsed !== null ? [parsed as Record<string, unknown>] : []
+  } catch {
+    return []
+  }
+}
+
+// The summary of these decision files' texts.
+export function summarize(texts: readonly string[]): Summary {
+  return texts
+    .flatMap(fileText => fileText.split('\n').filter(raw => raw.trim() !== ''))
+    .flatMap(parseLine)
+    .map(entryOf)
+    .filter((entry): entry is Entry => entry !== undefined)
+    .reduce(merge, { ...emptySummary(), files: texts.length })
+}
+
+export const newestFiles = <T extends { name: string }>(entries: readonly T[]): T[] =>
+  entries
+    .filter(entry => entry.name.endsWith('.jsonl'))
+    .sort((a, b) => a.name.localeCompare(b.name))
+    .slice(-FILES_MAX)
+
+const money = (dollars: number): string => `$${(Math.round(dollars * CENTS) / CENTS).toFixed(DECIMALS)}`
+
+const listOf = (record: Record<string, number>): string =>
+  Object.entries(record)
+    .sort((a, b) => b[1] - a[1])
+    .map(([key, n]) => `${key} ${n}`)
+    .join(', ')
+
+export function renderReport(summary: Summary, scope: string): string {
+  if (summary.turns === 0 && Object.keys(summary.moves).length === 0) {
+    return `Savings report (${scope}): nothing to report yet. Turns are counted once they finish.`
+  }
+  const saved = summary.baseline - summary.actual
+  const share = summary.baseline > 0 ? Math.round((saved / summary.baseline) * PERCENT) : 0
+  const average = (total: number, turns: number): number => (turns === 0 ? 0 : Math.round(total / turns))
+  const cache = [
+    `Cache: ${summary.switchedTurns} turn(s) began on another model; rewriting the conversation cost about ${money(summary.rewriteCost)} more than reading it, and is already in the cost above.`,
+    `Cache written per turn: ${average(summary.effortOnlyWrite, summary.effortOnlyTurns)} tokens after an effort-only change (${summary.effortOnlyTurns} turns), ${average(summary.steadyWrite, summary.steadyTurns)} on turns that changed nothing (${summary.steadyTurns}).`,
+  ]
+  const moved = Object.keys(summary.moves).length > 0 ? [`Subagents moved: ${listOf(summary.moves)}`] : []
+  const unpriced =
+    summary.unpriced > 0
+      ? [`${summary.unpriced} turn(s) on a model with no known price are left out of the money.`]
+      : []
+
+  return [
+    `Savings report (${scope}; ${summary.files} decision file${summary.files === 1 ? '' : 's'})`,
+    `Main-session turns: ${summary.turns} (${summary.routedTurns} routed)`,
+    `Estimated cost: ${money(summary.actual)}; the same tokens on the session's own model: ${money(summary.baseline)}`,
+    `Estimated saving: ${money(saved)} (${share}%)`,
+    `By model: ${Object.entries(summary.byModel)
+      .map(([model, row]) => `${model} ${row.turns} turns ${money(row.cost)}`)
+      .join('; ')}`,
+    `Effort sent: ${listOf(summary.efforts)}`,
+    ...cache,
+    ...moved,
+    ...unpriced,
+    'These are list-price estimates, not your bill; on a subscription nothing is billed per token.',
+    'Counted: main-session turns only. Subagent tokens are not counted, only how many were moved.',
+    'The saving is the model change alone. Effort cuts show up as fewer output tokens, which the comparison keeps, so they are not credited here.',
+  ].join('\n')
+}

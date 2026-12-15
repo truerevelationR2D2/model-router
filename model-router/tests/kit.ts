@@ -12,10 +12,14 @@ export type World = {
   config: string
   limits: Limits
   tokens?: number
+  // Whether the prompt cache is warm; undefined leaves it out of the reading.
+  cacheWarm?: boolean
   // What the merged settings hold (apiKeyHelper, env).
   settings?: Record<string, unknown>
   // The model family each main-loop step was sent to.
   seen: string[]
+  // The effort each main-loop step was sent with (undefined: none).
+  efforts: (string | undefined)[]
   // Files the plugin wrote, by path (the decision log).
   files: Record<string, string>
   // When set, every fs.write throws this message.
@@ -45,6 +49,7 @@ export const world = (partial: Partial<World> = {}): World => ({
   config: MAX,
   limits: HEADROOM,
   seen: [],
+  efforts: [],
   files: {},
   ...partial,
 })
@@ -75,6 +80,7 @@ export function engine(on: On, w: World) {
       startedAt: 0,
       context: { tokens: w.tokens ?? 1_000, window: 1_000_000 },
       rateLimits: w.limits,
+      ...(w.cacheWarm === undefined ? {} : { promptCache: { isWarm: w.cacheWarm, ttl: '5m' } }),
     },
   }))
   on('agent.register', (_, e) => ({ value: { agent: `model-router:${e.name}` } }))
@@ -87,9 +93,11 @@ export function engine(on: On, w: World) {
   on('turn.step', async function* (_, e) {
     // The family only: a request already on the right family keeps its full id.
     w.seen.push(['haiku', 'sonnet', 'opus', 'fable'].find(f => e.model.includes(f)) ?? e.model)
+    w.efforts.push(e.effort === undefined ? undefined : String(e.effort))
 
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
   })
+  on('turn.complete', (_, e) => ({ text: e.answer }))
   on('agent.spawn', (_, e) => ({ model: e.model ?? 'unset' }))
   on('classic.PostModelSwitch', () => ({}))
 
@@ -103,10 +111,40 @@ export async function submit($: Engine, text: string, kind: Kind = 'composer', t
 }
 
 // Requests arrive on the session's model, Opus, unless `model` says otherwise.
-export async function step($: Engine, turnId: string, index: number, model = 'claude-opus-5-5') {
-  for await (const _ of $.turn.step({ turnId, index, model, messageCount: 3 } as never)) {
+export async function step(
+  $: Engine,
+  turnId: string,
+  index: number,
+  model = 'claude-opus-5-5',
+  effort?: string | number,
+) {
+  for await (const _ of $.turn.step({ turnId, index, model, messageCount: 3, effort } as never)) {
     // drain
   }
+}
+
+// Ends a main-loop turn with the tokens the API reported for it.
+export async function complete(
+  $: Engine,
+  turnId: string,
+  model: string,
+  tokens: { input?: number; output?: number; read?: number; write?: number; hour?: number } = {},
+) {
+  await $.turn.complete({
+    turnId,
+    answer: 'done',
+    durationMs: 10,
+    isAborted: false,
+    reason: 'answer',
+    usage: {
+      model,
+      input_tokens: tokens.input ?? 1_000_000,
+      output_tokens: tokens.output ?? 100_000,
+      cache_read_input_tokens: tokens.read ?? 0,
+      cache_creation_input_tokens: tokens.write ?? 0,
+      ...(tokens.hour === undefined ? {} : { ephemeral_5m_input_tokens: (tokens.write ?? 0) - tokens.hour, ephemeral_1h_input_tokens: tokens.hour }),
+    },
+  } as never)
 }
 
 // Submits `text`, starts its turn and runs its first step on Sonnet, so a

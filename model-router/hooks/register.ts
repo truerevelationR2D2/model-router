@@ -7,7 +7,19 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { ModelRouterDecision, ModelRouterLog, ModelRouterSession } from '../types'
 import { agentSpecs, ARCHITECT_TYPE } from './agents'
-import { emptyLog, loadLog, newDecisionFile, openDecisionFile, saveLog, withDecision, writeDecision } from './log'
+import { cacheGuard, DEFAULT_RECENT } from './cache'
+import type { Recent } from './cache'
+import { asksForDeepThought, effortFor } from './effort'
+import {
+  emptyLog,
+  loadLog,
+  newDecisionFile,
+  openDecisionFile,
+  saveLog,
+  withDecision,
+  writeDecision,
+  writeUsage,
+} from './log'
 import type { DecisionFile, SpawnDetail } from './log'
 import { detectPlan, reasonOf } from './plan'
 import {
@@ -21,13 +33,22 @@ import {
   TIERS,
 } from './policy'
 import type { Budget, FableGate, FableLimits, PlanInfo, RouterState, Tier } from './policy'
+import { newestFiles, renderReport, summarize } from './report'
 
 // A decision waiting for its turn. `queued` is a prompt typed over a running
 // turn: it starts a turn later, in order, or is delivered into the running one.
 // `during` is the turn it was typed over; undefined when sent while idle.
-type Pending = { text: string; tier: Tier; model: string; reason: string; during?: string }
+type Pending = {
+  text: string
+  tier: Tier
+  model: string
+  reason: string
+  during?: string
+  // The prompt asked for deep thinking: its effort is left as the session has it.
+  keepEffort: boolean
+}
 
-type Reading = { budget: Budget; contextTokens?: number }
+type Reading = { budget: Budget; contextTokens?: number; cacheWarm?: boolean }
 
 // What the router knows for the session. `session` and `log` are mirrored into
 // the host's state so they survive a hot reload; the rest starts over.
@@ -46,7 +67,20 @@ type Router = {
   // The running main turn's model and tier; undefined runs it on the session's own.
   turnModel?: string
   turnTier?: Tier
+  // The model the session had the running turn on before any rewrite, the
+  // effort last sent for it, and whether the prompt asked to keep its effort.
+  turnBaseline?: string
+  turnEffort?: string
+  turnKeepEffort: boolean
+  // The model the prompt cache is on (the last main request's), what the last
+  // finished turn ran on and with, and what a turn typically adds.
+  cacheModel?: string
+  lastTurnModel?: string
+  lastTurnEffort?: string
+  recent: Recent
   architectModel: string
+  // Move the effort of routed turns, not only the model.
+  routeEffort: boolean
   // Re-route generic spawns that arrive already set to Opus.
   rerouteOpus: boolean
   file: DecisionFile
@@ -91,6 +125,7 @@ async function readUsage($: EngineInterface): Promise<Reading> {
     return {
       budget: { fiveHour: percent('five_hour'), sevenDay: percent('seven_day') },
       contextTokens: usage.context.tokens,
+      cacheWarm: usage.promptCache?.isWarm,
     }
   } catch {
     // No reading: fableGate keeps Fable closed and modelFor keeps off Haiku.
@@ -150,12 +185,41 @@ async function statusText($: EngineInterface, router: Router): Promise<string> {
     `Last turn: ${router.turnModel ?? 'session model'}${router.turnTier ? ` (${router.turnTier})` : ''}`,
     `Fable: ${fable.ok ? 'available' : `off, ${fable.why}`}; ${session.fableTurns}/${limits.turnLimit} uses this session`,
     `Usage: 5-hour ${budget.fiveHour ?? '?'}%, weekly ${budget.sevenDay ?? '?'}% (Fable ceilings ${limits.fiveHourCeiling}% / ${limits.weeklyCeiling}%)`,
+    `Effort routing: ${router.routeEffort ? 'on' : 'off'}`,
     decisionFileText(router.file),
     `Routed this session, by model: ${JSON.stringify(log.counts)}`,
     ...log.recent
       .slice(-5)
       .map(d => `  ${d.who.padEnd(8)} ${d.model.padEnd(6)} ${d.tier.padEnd(8)} ${d.reason}`),
   ].join('\n')
+}
+
+// The savings report: this session's decision file, or with `all` every file
+// in its folder. Waits for lines still being written first.
+async function reportText($: EngineInterface, router: Router, all: boolean): Promise<string> {
+  const path = router.file.path
+  if (path === undefined) return 'Savings report: no decision file this session, so nothing was recorded.'
+  try {
+    await router.file.queue
+    const readOne = async (file: string): Promise<string[]> => {
+      if (!(await $.fs.exists(file))) return []
+      const body = await $.fs.read(file)
+
+      return typeof body === 'string' ? [body] : []
+    }
+    if (!all) return renderReport(summarize(await readOne(path)), 'this session')
+
+    // Drops the file name: "C:/u/.claude/model-router/decisions/a.jsonl" gives
+    // "C:/u/.claude/model-router/decisions"; a bare "a.jsonl" is left whole.
+    // Try it: https://regex101.com/?regex=%5B%5C%5C%2F%5D%5B%5E%5C%5C%2F%5D*%24
+    const folder = path.replace(/[\\/][^\\/]*$/, '')
+    const entries = newestFiles(await $.fs.list(folder))
+    const texts = (await Promise.all(entries.map(entry => readOne(`${folder}/${entry.name}`)))).flat()
+
+    return renderReport(summarize(texts), 'recent sessions')
+  } catch (error) {
+    return `Savings report: could not read the decision files (${reasonOf(error)}).`
+  }
 }
 
 // The architect is Fable wherever the plan includes it; agent.spawn moves each
@@ -185,11 +249,19 @@ async function routePrompt(
       : settle(router.state, classify(text), router.downgradeVotes)
   router.state = settled.state
 
-  const { budget, contextTokens } = await readUsage($)
-  const choice = modelFor(settled.tier, gateFor(router, budget), contextTokens)
+  const { budget, contextTokens, cacheWarm } = await readUsage($)
+  const wanted = modelFor(settled.tier, gateFor(router, budget), contextTokens)
+  // A move down that would cost more to rewrite the cache than it saves waits
+  // for the cache to go cold. A pin applies at once.
+  const hold =
+    mode === 'pinned'
+      ? { stay: false, note: undefined }
+      : cacheGuard({ from: router.cacheModel, to: wanted.model, context: contextTokens, warm: cacheWarm, recent: router.recent })
+  const choice =
+    hold.stay && router.cacheModel !== undefined ? { model: router.cacheModel, note: hold.note } : wanted
   const reason = choice.note ? `${settled.reason}; ${choice.note}` : settled.reason
 
-  return { text, tier: settled.tier, model: choice.model, reason, during }
+  return { text, tier: settled.tier, model: choice.model, reason, during, keepEffort: asksForDeepThought(text) }
 }
 
 // The decision made for this turn's prompt.
@@ -223,6 +295,9 @@ function takePending(router: Router, text: string): Pending | undefined {
 // Takes the decision made for this turn, checks it again against what is true
 // now (a queued prompt may start long after it was decided), and records it.
 async function startTurn($: EngineInterface, router: Router, text: string): Promise<void> {
+  router.turnBaseline = undefined
+  router.turnEffort = undefined
+  router.turnKeepEffort = false
   const taken = takePending(router, text)
   if (taken === undefined || router.session.mode === 'off') {
     router.turnModel = undefined
@@ -249,6 +324,7 @@ async function startTurn($: EngineInterface, router: Router, text: string): Prom
   }
   router.turnModel = model
   router.turnTier = taken.tier
+  router.turnKeepEffort = taken.keepEffort
   $.ui.status(`router: ${model} (${taken.tier})`)
   await saveSession($, router)
   await record($, router, { at: await $.clock.now(), who: 'turn', tier: taken.tier, model, reason })
@@ -322,7 +398,10 @@ export const register: Register = (on, options) => {
     log: emptyLog(),
     state: {},
     pending: [],
+    turnKeepEffort: false,
+    recent: DEFAULT_RECENT,
     architectModel: 'opus',
+    routeEffort: options.routeEffort !== false,
     rerouteOpus: options.rerouteOpusSubagents !== false,
     file: newDecisionFile(),
   }
@@ -339,7 +418,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: 'router',
       description:
-        'Model router: status | auto | off | pin <quick|standard|code|critical> | plan',
+        'Model router: status | report [all] | auto | off | pin <quick|standard|code|critical> | plan',
     })
     $.ui.status(`router: ${router.session.mode === 'off' ? 'off' : router.plan.plan}`)
 
@@ -381,15 +460,66 @@ export const register: Register = (on, options) => {
   })
 
   // Every model request of the main loop in this turn goes to the turn's
-  // model, so a turn never switches mid-way and its cache stays warm.
+  // model, so a turn never switches mid-way and its cache stays warm. The
+  // effort is moved the same way, a step at a time (a rewrite lasts one step).
   on('turn.step', async function* ($, e, next) {
-    const model = router.turnModel
     const isMain = e.agentId === undefined
-    const skip =
-      !isMain || router.session.mode === 'off' || model === undefined || isFamily(e.model, model)
+    if (isMain) router.turnBaseline ??= e.model
+    const model = router.turnModel
+    const skip = !isMain || router.session.mode === 'off' || model === undefined
+    if (isMain && skip) router.cacheModel = e.model
     if (skip) return yield* next(e)
 
-    return yield* next({ ...e, model })
+    const swap = !isFamily(e.model, model)
+    router.cacheModel = swap ? model : e.model
+    const level =
+      router.routeEffort && !router.turnKeepEffort && router.turnTier !== undefined
+        ? effortFor(router.turnTier, e.effort)
+        : undefined
+    router.turnEffort = level ?? (typeof e.effort === 'string' ? e.effort : undefined)
+    if (!swap && level === undefined) return yield* next(e)
+
+    return yield* next({
+      ...e,
+      ...(swap ? { model } : {}),
+      ...(level === undefined ? {} : { effort: level }),
+    })
+  })
+
+  // What a finished main-session turn used, for the savings report. Observe
+  // only: the answer passes through untouched, and a failure here never
+  // touches the turn.
+  on('turn.complete', async ($, e, next) => {
+    const done = await next(e)
+    if (e.agentId === undefined && e.usage !== undefined) {
+      try {
+        const usage = e.usage
+        const written = usage.cache_creation_input_tokens
+        const hour = usage.ephemeral_1h_input_tokens ?? 0
+        await writeUsage($, router.file, {
+          at: await $.clock.now(),
+          tier: router.turnTier ?? 'unrouted',
+          model: usage.model,
+          baseline: router.turnBaseline ?? usage.model,
+          routed: router.turnModel !== undefined,
+          effort: router.turnEffort,
+          switched: router.lastTurnModel !== undefined && !isFamily(usage.model, router.lastTurnModel),
+          effortChanged: router.lastTurnEffort !== undefined && router.lastTurnEffort !== router.turnEffort,
+          input: usage.input_tokens,
+          output: usage.output_tokens,
+          cacheRead: usage.cache_read_input_tokens,
+          cacheWrite5m: Math.max(0, written - hour),
+          cacheWrite1h: hour,
+        })
+        router.lastTurnModel = usage.model
+        router.lastTurnEffort = router.turnEffort
+        router.recent = { output: usage.output_tokens, fresh: usage.input_tokens }
+      } catch (error) {
+        $.ui.log(`model-router: usage not recorded: ${reasonOf(error)}`, { to: 'debug' })
+      }
+    }
+
+    return done
   })
 
   // The Fable check runs even with the router off: turning routing off is
@@ -511,8 +641,9 @@ export const register: Register = (on, options) => {
 
       return { text: `Plan: ${router.plan.plan} (${router.plan.source}); architect on ${router.architectModel}.` }
     }
+    if (verb === 'report') return { text: await reportText($, router, arg === 'all') }
     if (verb !== 'status' && verb !== '') {
-      return { text: `Unknown /router command "${verb.slice(0, 20)}". Use status, auto, off, pin <tier> or plan.` }
+      return { text: `Unknown /router command "${verb.slice(0, 20)}". Use status, report [all], auto, off, pin <tier> or plan.` }
     }
 
     return { text: await statusText($, router) }

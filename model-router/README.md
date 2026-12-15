@@ -38,6 +38,14 @@ Routes each turn of a Claude Code session, and each generic or workflow subagent
 
 Generic subagents (`general-purpose`, `claude`) and workflow agents (`workflow-subagent`) get a model picked by the same rules when they name none. They do too when they arrive set to Opus, because most generic and workflow spawns reach the router already on Opus even though nobody asked for it. A spawn set to Opus is only ever moved down, never up to Fable, and one that stays on Opus keeps the exact model id it asked for. Turn the `rerouteOpusSubagents` option off, or pin the session with `/router pin`, to leave such spawns on Opus. A spawn set to Sonnet or Haiku is left as asked. Every other agent type keeps its own model. A Fable request that the gate refuses is moved to Opus.
 
+## Effort and cache
+
+**Effort.** Alongside the model, the router moves how hard a turn thinks (`routeEffort`, on by default). Quick turns are capped at low and standard turns at medium, so a session set to high or max doesn't spend that on a one-line answer. Critical turns are raised to at least high. Code turns keep your session's level. A level you set lower is never raised, a prompt that says "ultrathink" or "think harder" keeps its level, and a model with no effort setting is left alone. Subagents are not touched, only the main session.
+
+**Cache.** A prompt cache belongs to one model, so moving a long conversation to a cheaper model makes the next request write the whole conversation again at the cache-write price, which can cost more than the cheaper model saves. Before it moves a turn down, the router prices that rewrite against the saving over the next three turns. If the rewrite costs more it stays on the current model, notes why in the decision reason, and moves once the cache has gone cold, when the rewrite would happen anyway. Moves up, conversations under 20,000 tokens and a pinned session are never held back.
+
+Effort changes can also break the cache. Anthropic's API docs say a top-level effort change does, and that the per-message path Claude Code uses on these models does not. This hasn't been confirmed here, so `/router report` shows how much cache is written on turns where only the effort changed against turns that changed nothing. Turn `routeEffort` off if the first number is much higher.
+
 ## Commands
 
 `/router` shows the plan, mode, Fable status, usage, the decision file's path and recent decisions. If the file couldn't be opened it says why. If writes have failed, it shows how many this session, the last error and any lines still waiting. A failed write's line is kept and written with the next one, including after a plugin reload. It also takes these arguments:
@@ -45,6 +53,7 @@ Generic subagents (`general-purpose`, `claude`) and workflow agents (`workflow-s
 - `/router off`: turns routing off.
 - `/router pin <quick|standard|code|critical>`: holds every turn on one tier, and leaves subagents set to Opus on Opus. Subagents that name no model are still routed by their task.
 - `/router plan`: detects the plan again.
+- `/router report [all]`: estimated cost of this session's turns (or the last 60 sessions with `all`) against the same tokens on the model each turn started on. It counts the cache rewrites that model switches caused, shows the effort sent, and lists the subagents that were moved. Prices are list-price estimates in `hooks/prices.ts`, main-session tokens only.
 
 Choosing a model yourself turns the router off until `/router auto`. That covers `/model <name>`, the model picker, the `/config` Model row and the SDK. A pin applies from the next turn. The mode, the pin and the session's Fable count survive a plugin reload. With the router off, a subagent asking for Fable still goes through the Fable gate.
 
@@ -55,6 +64,8 @@ Each session's decisions are logged in that session's own state, held by Claude 
 Every decision is also written to a file that outlives the session: `~/.claude/model-router/decisions/<date>-<id>.jsonl`, one file per session, one JSON line per decision. That includes the spawns the router leaves alone (tier `kept`), forks and resumed agents (`kind: "fork"` or `"resume"`). A fork of a Fable turn uses one of the session's Fable turns, so it is also recorded in the session log. For a subagent, the line also records its agent type, the model it asked for (`asked`), the parent's model and the workflow run id. Turns the router doesn't decide (router off, notifications, scheduled tasks) get no line. Use this file to check where a model choice came from. It never holds prompt text, and each file keeps its newest 5,000 lines.
 
 ## Limits
+
+- **The saving figure is an estimate.** It prices the same tokens on another model. It doesn't credit effort cuts, which show up as fewer output tokens, and it leaves out subagent tokens.
 
 - **Undocumented plan fields:** plan detection relies on fields in `~/.claude.json` that may change. If detection breaks, set the `plan` option by hand.
 - **Fable ceiling uses all-model usage:** the weekly reading covers every model, not just Fable.

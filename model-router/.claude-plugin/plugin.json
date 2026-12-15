@@ -1,6 +1,6 @@
 {
   "name": "model-router",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": { "name": "rcarter" },
   "license": "MIT",
   "types": "./types/index.d.ts",
@@ -35,6 +35,12 @@
       "type": "boolean",
       "title": "Re-route generic subagents set to Opus",
       "description": "Generic and workflow subagents that arrive set to Opus are routed by their task, and only ever moved down. Turn off to leave them on Opus.",
+      "default": true
+    },
+    "routeEffort": {
+      "type": "boolean",
+      "title": "Route effort as well as model",
+      "description": "Caps quick and standard turns at low and medium effort, and raises critical turns to at least high. Code turns keep your session's level, and a prompt that asks for deep thinking keeps it. Turn off to leave effort alone.",
       "default": true
     },
     "downgradeVotes": {

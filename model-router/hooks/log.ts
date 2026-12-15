@@ -179,10 +179,37 @@ export async function writeDecision(
   decision: ModelRouterDecision,
   detail: SpawnDetail = {},
 ): Promise<void> {
+  const line = JSON.stringify({ ...decision, at: new Date(decision.at).toISOString(), ...detail })
+  await appendLine($, file, line)
+}
+
+// What a finished main-session turn used, for the savings report: tokens by
+// kind, the model it ran on and the one the session had started it on.
+export type UsageLine = {
+  at: number
+  tier: string
+  model: string
+  baseline: string
+  routed: boolean
+  effort?: string
+  // This turn began on another model, or on another effort, than the one before.
+  switched: boolean
+  effortChanged: boolean
+  input: number
+  output: number
+  cacheRead: number
+  cacheWrite5m: number
+  cacheWrite1h: number
+}
+
+export async function writeUsage($: EngineInterface, file: DecisionFile, usage: UsageLine): Promise<void> {
+  await appendLine($, file, JSON.stringify({ kind: 'usage', who: 'turn', ...usage, at: new Date(usage.at).toISOString() }))
+}
+
+async function appendLine($: EngineInterface, file: DecisionFile, line: string): Promise<void> {
   const path = file.path
   if (path === undefined) return
   const max = file.max ?? FILE_LINES_MAX
-  const line = JSON.stringify({ ...decision, at: new Date(decision.at).toISOString(), ...detail })
   file.pending = [...file.pending, { n: ++file.seq, line }].slice(-max)
   file.queue = file.queue
     .then(async () => {
