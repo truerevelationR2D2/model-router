@@ -42,7 +42,7 @@ const modeCheck = ({ mode }: Facts): Check => {
   return { status: mode === 'pinned' ? 'info' : 'ok', name: 'Mode', detail: mode }
 }
 
-const usageCheck = ({ usage, plan }: Facts): Check => {
+const usageCheck = ({ usage, plan, seen }: Facts): Check => {
   const hasBoth = usage.fiveHour !== undefined && usage.sevenDay !== undefined
   if (hasBoth) {
     return { status: 'ok', name: 'Usage reading', detail: `5-hour ${usage.fiveHour}%, weekly ${usage.sevenDay}%` }
@@ -56,6 +56,12 @@ const usageCheck = ({ usage, plan }: Facts): Check => {
   }
   if (plan.plan === 'api') {
     return { status: 'info', name: 'Usage reading', detail: 'none on API billing; Fable stays off' }
+  }
+
+  // The reading comes with the first model response, so before one it is
+  // expected to be missing.
+  if (seen.steps === 0) {
+    return { status: 'info', name: 'Usage reading', detail: 'none until the first reply; Fable stays closed until then' }
   }
 
   return {
@@ -72,7 +78,7 @@ const fileCheck = ({ file }: Facts): Check => {
       status: 'fail',
       name: 'Decision file',
       detail: `could not be opened (${file.openError})`,
-      fix: 'Check that the .claude folder in your home folder is writable, or set CLAUDE_CONFIG_DIR.',
+      fix: "The router couldn't read or save its session state when the session started. Run /reload-plugins or restart Claude Code.",
     }
   }
   if (file.path === undefined) {

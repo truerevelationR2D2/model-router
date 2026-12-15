@@ -37,6 +37,7 @@ import {
   TIERS,
   capsBelowFable,
   clampModel,
+  fitHaiku,
   isLevel,
 } from './policy'
 import type { Bounds, Budget, FableGate, FableLimits, PlanInfo, RouterState, Tier } from './policy'
@@ -79,6 +80,11 @@ type Router = {
   turnBaseline?: string
   turnEffort?: string
   turnKeepEffort: boolean
+  // Whether this turn has been held to the bounds yet: a turn the router did
+  // not decide is checked once, at its first main request.
+  turnBoundsChecked: boolean
+  // Whether the last finished main turn ran on a model the router set.
+  lastTurnRouted: boolean
   // Cache misses seen on this turn's requests, written with its usage line.
   turnMisses: Miss[]
   // The model the prompt cache is on (the last main request's), what the last
@@ -392,6 +398,7 @@ async function startTurn($: EngineInterface, router: Router, text: string): Prom
   router.turnBaseline = undefined
   router.turnEffort = undefined
   router.turnKeepEffort = false
+  router.turnBoundsChecked = false
   router.turnMisses = []
   const taken = takePending(router, text)
   if (taken === undefined || router.session.mode === 'off') {
@@ -422,12 +429,53 @@ async function startTurn($: EngineInterface, router: Router, text: string): Prom
     model = held.model
     reason = `${reason}; ${held.note}`
   }
+  const fit = fitHaiku(model, contextTokens)
+  if (fit.note !== undefined) {
+    model = fit.model
+    reason = `${reason}; ${fit.note}`
+  }
+  router.turnBoundsChecked = true
   router.turnModel = model
   router.turnTier = taken.tier
   router.turnKeepEffort = taken.keepEffort
   $.ui.status(`router: ${model} (${taken.tier})`)
   await saveSession($, router)
   await record($, router, { at: await $.clock.now(), who: 'turn', tier: taken.tier, model, reason })
+}
+
+// The model a spawn would run on if left alone and named none: its
+// definition's model for the router's own agents, the parent's for the
+// generic types, which inherit it. Any other type's definition can't be seen
+// from a spawn, so its model is unknown.
+function definedModel(router: Router, type: string, parent: string): string | undefined {
+  const own = agentSpecs(router.architectModel).find(spec => `model-router:${spec.name}` === type)
+  if (own !== undefined) return own.model
+
+  return ROUTED_TYPES.has(type) ? parent : undefined
+}
+
+const bounded = (bounds: Bounds): boolean => bounds.max !== undefined || bounds.min !== undefined
+
+// A turn the router did not decide (a slash command, a notification, a
+// scheduled task, a prompt whose routing failed) still runs inside the bounds:
+// its session model is held to them at its first main request.
+async function holdUnrouted($: EngineInterface, router: Router, sessionModel: string): Promise<void> {
+  const held = clampModel(sessionModel, router.bounds)
+  if (held.note === undefined) return
+
+  let { model } = held
+  let reason = `undecided turn on ${sessionModel}; ${held.note}`
+  const { contextTokens } = await readUsage($)
+  const fit = fitHaiku(model, contextTokens)
+  if (fit.note !== undefined) {
+    model = fit.model
+    reason = `${reason}; ${fit.note}`
+  }
+  if (isFamily(sessionModel, model)) return
+  router.turnModel = model
+  $.ui.status(`router: ${model} (held)`)
+  await saveSession($, router)
+  await record($, router, { at: await $.clock.now(), who: 'turn', tier: 'capped', model, reason })
 }
 
 // The model a spawn should run on, or undefined to leave it as asked.
@@ -499,6 +547,8 @@ export const register: Register = (on, options) => {
     state: {},
     pending: [],
     turnKeepEffort: false,
+    turnBoundsChecked: false,
+    lastTurnRouted: false,
     turnMisses: [],
     recent: DEFAULT_RECENT,
     agentsFailed: [],
@@ -581,9 +631,18 @@ export const register: Register = (on, options) => {
         effortSteps: router.seen.effortSteps + (e.effort === undefined ? 0 : 1),
       }
     }
+    if (isMain && !router.turnBoundsChecked && router.session.mode !== 'off') {
+      router.turnBoundsChecked = true
+      await holdUnrouted($, router, e.model)
+    }
     const model = router.turnModel
     const skip = !isMain || router.session.mode === 'off' || model === undefined
-    if (isMain && skip) router.cacheModel = e.model
+    if (isMain && skip) {
+      router.cacheModel = e.model
+      // The effort actually sent, so the usage line never reads a turn the
+      // router left alone as an effort change.
+      router.turnEffort = typeof e.effort === 'string' ? e.effort : router.turnEffort
+    }
     if (skip) {
       const result = yield* next(e)
       if (isMain) await noteMiss($, router, result.usage)
@@ -625,9 +684,13 @@ export const register: Register = (on, options) => {
           model: usage.model,
           baseline: router.turnBaseline ?? usage.model,
           routed: router.turnModel !== undefined,
+          prevRouted: router.lastTurnRouted,
           effort: router.turnEffort,
           switched: router.lastTurnModel !== undefined && !isFamily(usage.model, router.lastTurnModel),
-          effortChanged: router.lastTurnEffort !== undefined && router.lastTurnEffort !== router.turnEffort,
+          effortChanged:
+            router.lastTurnEffort !== undefined &&
+            router.turnEffort !== undefined &&
+            router.lastTurnEffort !== router.turnEffort,
           input: usage.input_tokens,
           output: usage.output_tokens,
           cacheRead: usage.cache_read_input_tokens,
@@ -637,6 +700,7 @@ export const register: Register = (on, options) => {
         })
         router.lastTurnModel = usage.model
         router.lastTurnEffort = router.turnEffort
+        router.lastTurnRouted = router.turnModel !== undefined
         router.recent = { output: usage.output_tokens, fresh: usage.input_tokens }
         const { contextTokens } = await readUsage($)
         if (contextTokens !== undefined) {
@@ -703,10 +767,10 @@ export const register: Register = (on, options) => {
     const found = await spawnModel($, router, e)
     // The bounds hold every new subagent but forks and resumes, which the
     // engine keeps on their model; routing off leaves them as asked too.
-    const base = found?.model ?? e.model ?? (e.subagentType === ARCHITECT_TYPE ? router.architectModel : e.parentModel)
-    const held = router.session.mode === 'off' ? { model: base } : clampModel(base, router.bounds)
+    const base = found?.model ?? e.model ?? definedModel(router, e.subagentType, e.parentModel)
+    const held = router.session.mode === 'off' || base === undefined ? undefined : clampModel(base, router.bounds)
     const routed =
-      held.note === undefined
+      held?.note === undefined
         ? found
         : {
             model: held.model,
@@ -720,7 +784,9 @@ export const register: Register = (on, options) => {
         who: 'subagent',
         tier: 'kept',
         model: e.model ?? 'unset',
-        reason: `${e.subagentType}: left as asked`,
+        reason: base === undefined && bounded(router.bounds)
+          ? `${e.subagentType}: left as asked; its definition's model can't be seen, so the limits don't apply`
+          : `${e.subagentType}: left as asked`,
       }, detail)
 
       return next(e)

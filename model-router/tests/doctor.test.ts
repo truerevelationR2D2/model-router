@@ -81,3 +81,15 @@ test('/router doctor reports on a live session', async ($, on) => {
   expect(text).toMatch(/\[ok\] Decision file:/)
   expect(text).toMatch(/\[ok\] Agents:/)
 })
+
+test('before the first reply a subscription session has no usage warning', () => {
+  const fresh = { ...healthy, usage: {}, seen: { steps: 0, completes: 0, spawns: 0, effortSteps: 0 }, decisions: 0 }
+  expect(statusOf(fresh, 'Usage reading')).toBe('info')
+  expect(statusOf({ ...healthy, usage: {} }, 'Usage reading')).toBe('warn')
+})
+
+test('an open error points at the session state, not folder permissions', () => {
+  const check = runChecks({ ...healthy, file: { ...healthy.file, openError: 'state unavailable' } }).find(c => c.name === 'Decision file')
+  expect(check?.status).toBe('fail')
+  expect(check?.fix).toMatch(/session state/)
+})

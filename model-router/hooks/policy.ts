@@ -94,7 +94,11 @@ const FOLLOW_UP_MAX = 60
 
 // Paths and file names say where, not what: "fix the typo in
 // docs/architecture.md" is not architecture work.
-const PATHS = /\S*[\\/]\S*|\b[\w-]+\.[a-z]{1,5}\b/gi
+// A path is told by its shape: a leading root, drive, ~, ./ or ../, two or
+// more separators, or a file extension. Two words joined by one slash
+// ("architecture/design", "and/or") are prose.
+const PATHS =
+  /(?<!\S)(?:[a-z]:|~|\.{1,2})?[\\/]\S*|\S+[\\/]\S+[\\/]\S*|\S*[\\/]\S*\.[a-z]{1,5}\b|\b[\w-]+\.[a-z]{1,5}\b/gi
 
 // Work on the security package is critical wherever it is named.
 const SECURITY_PACKAGE = /packages[\\/]security\b/i
@@ -103,7 +107,9 @@ const SECURITY_PACKAGE = /packages[\\/]security\b/i
 // docs/threat-model.md is not.
 const CRITICAL: readonly Rule[] = [
   [/\bthreat[- ]?model/i, 'threat model'],
-  [/\badr[- ]?\d+\b|\barchitecture decision record/i, 'ADR'],
+  // An ADR counts on its own with a number, or with a drafting verb before it
+  // ("Draft an ADR for the queue"), so a lookup ("list the ADR files") stays one.
+  [/\badr[- ]?\d+\b|\barchitecture decision records?\b|\b(draft|write|propose|author)\w*\b[^.?!]{0,30}\badrs?\b/i, 'ADR'],
   [/\bkey (management|rotation|derivation|exchange)\b/i, 'key management'],
   [/\bsecurity (review|audit|model|design|architecture|baseline|posture)\w*/i, 'security design'],
   [/\battack surface\b|\bsupply[- ]chain (attack|risk|security)\b/i, 'attack surface'],
@@ -111,7 +117,7 @@ const CRITICAL: readonly Rule[] = [
 
 // Critical only alongside design intent, and checked with paths removed.
 const CRITICAL_TOPICS: readonly Rule[] = [
-  [/\barchitect(ure|ural)?\b/i, 'architecture'],
+  [/\barchitect(ures?|ural)?\b/i, 'architecture'],
   [/\bcrypto(graphy|graphic)?\b|\b(en|de)crypt(ion|ing|ed|s)?\b/i, 'cryptography'],
   [/\b(fips|cmmc|fedramp|zero[- ]trust)\b|\bnist\s*(sp\s*)?800/i, 'compliance control'],
   // Plurals and longer forms too ("design docs", "design document"), so the
@@ -123,6 +129,13 @@ const CRITICAL_TOPICS: readonly Rule[] = [
 // "fix the typo in the threat model" goes to Opus, not Fable.
 const SURFACE_EDIT =
   /\b(typos?|spelling|misspell\w*|grammar|wording|punctuation|capitali[sz]ation|formatting|whitespace|indentation|broken links?|dead links?)\b/i
+
+// An edit verb close before a surface word makes the surface edit the task,
+// even beside a design word ("fix the wording of the decision in ADR-7").
+const SURFACE_FIX = new RegExp(
+  `\\b(fix|fixes|fixing|correct|tidy|clean up|proofread|reformat|polish)\\b[^.?!]{0,40}?${SURFACE_EDIT.source}`,
+  'i',
+)
 
 const DESIGN_INTENT =
   /\b(design|propose|proposal|decide|decision|evaluate|compare|trade-?offs?|draft|choose|recommend|should (we|i)|assess|strategy)\b/i
@@ -194,7 +207,10 @@ export function classify(input: string): Verdict {
   const strong = firstRule(CRITICAL, prose)
   const topic = firstRule(CRITICAL_TOPICS, prose)
   const hasIntent = DESIGN_INTENT.test(withoutTopics(prose))
-  const critical = SURFACE_EDIT.test(prose)
+  // A surface word in a design request ("including injection through log
+  // formatting") is part of the subject, not the task.
+  const surface = SURFACE_FIX.test(prose) || (SURFACE_EDIT.test(prose) && !hasIntent)
+  const critical = surface
     ? undefined
     : ((SECURITY_PACKAGE.test(text) ? 'security package' : undefined) ??
       strong?.[1] ??
@@ -213,7 +229,7 @@ export function classify(input: string): Verdict {
   // never answered below Opus.
   const touched =
     (SECURITY_PACKAGE.test(text) ? 'security package' : undefined) ?? strong?.[1] ?? topic?.[1]
-  if (touched !== undefined && SURFACE_EDIT.test(prose)) {
+  if (touched !== undefined && surface) {
     return tierVerdict('code', `${touched} (surface edit)`)
   }
   if (topic !== undefined) return tierVerdict('code', `${topic[1]} (no design intent)`)
@@ -330,6 +346,19 @@ export function modelFor(
   return { model: MODELS[tier] }
 }
 
+// A turn held to Haiku by maxTier still has to fit Haiku's window: past the
+// cap (or at an unknown size) the request would fail outright, so the cap is
+// waived for that turn and the next model up is used.
+export function fitHaiku(
+  model: string,
+  contextTokens: number | undefined,
+): { model: string; note?: string } {
+  if (!isFamily(model, 'haiku')) return { model }
+  if (contextTokens !== undefined && contextTokens <= HAIKU_CONTEXT_CAP) return { model }
+
+  return { model: MODELS.standard, note: 'maxTier haiku waived: context too large or unknown for Haiku' }
+}
+
 // The request names a full id (`claude-opus-5-5`) or an alias (`opus`).
 export const isFamily = (model: string, alias: string): boolean =>
   model.toLowerCase().includes(alias.toLowerCase())
@@ -400,7 +429,9 @@ export function clampModel(model: string, bounds: Bounds): { model: string; note
   const held = bounds.max === undefined ? floor : Math.min(floor, rankOf(bounds.max))
   if (held === rank) return { model }
   const level = LEVELS[held] ?? model
-  const which = held < rank ? `maxTier ${bounds.max}` : `minTier ${bounds.min}`
+  // Named by the step that set the result: the cap whenever it lowered the
+  // floored rank, the floor only when the floor is the final value.
+  const which = held < floor ? `maxTier ${bounds.max}` : `minTier ${bounds.min}`
 
   return { model: level, note: `held to ${which}` }
 }

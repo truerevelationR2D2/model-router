@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { MISS_MIN_WRITE, missCost, missOf } from '../hooks/misses'
-import { renderReport, summarize } from '../hooks/report'
+import { newestFiles, renderReport, summarize } from '../hooks/report'
 import { complete, engine, logLines, start, step, submit, world } from './kit'
 
 const usage = (read: number, write: number, hour = 0) => ({
@@ -64,4 +64,21 @@ test('a request that reads its cache leaves no miss on the line', async ($, on) 
   await step($, 'T1', 0)
   await complete($, 'T1', 'claude-opus-5-5', { read: 90_000, write: 200 })
   expect(logLines(w).find(entry => entry.kind === 'usage')?.misses).toBeUndefined()
+})
+
+test('a rewrite on the way back from a router move is the router\'s', () => {
+  const text = JSON.stringify({
+    kind: 'usage', model: 'claude-opus-5-5', baseline: 'claude-opus-5-5', input: 1, output: 1, cacheRead: 0, cacheWrite1h: 100_000,
+    routed: false, prevRouted: true, switched: true,
+    misses: [{ model: 'claude-opus-5-5', written5m: 0, written1h: 100_000, causes: ['model_changed'] }],
+  })
+  expect(summarize([text]).routerMisses.count).toBe(1)
+})
+
+test('the report keeps the most recently changed files', () => {
+  const files = Array.from({ length: 70 }, (_, at) => ({ name: `2026-12-15-${(1000 - at).toString(36)}.jsonl`, mtimeMs: at }))
+  const kept = newestFiles(files)
+  expect(kept.length).toBe(60)
+  expect(kept.some(file => file.mtimeMs === 69)).toBe(true)
+  expect(kept.some(file => file.mtimeMs === 9)).toBe(false)
 })

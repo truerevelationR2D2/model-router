@@ -111,12 +111,13 @@ const addMiss = (row: MissRow | undefined, cost: number): MissRow => ({
 const strings = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item !== '') : []
 
-// The misses a usage line carries. One is the router's when the router moved
-// this turn to another model and the engine blames the model change (or
-// could not say).
+// The misses a usage line carries. One is the router's when the turn switched
+// model with the router on either side of the switch (it moved this turn, or
+// moved the last one and this one returns), and the engine blames the model
+// change (or could not say).
 function missesOf(line: Record<string, unknown>, model: string): MissEntry[] {
   if (!Array.isArray(line.misses)) return []
-  const routerMoved = line.routed === true && line.switched === true
+  const routerMoved = (line.routed === true || line.prevRouted === true) && line.switched === true
 
   return line.misses
     .filter((raw): raw is Record<string, unknown> => typeof raw === 'object' && raw !== null)
@@ -243,10 +244,12 @@ export function summarize(texts: readonly string[]): Summary {
     .reduce(merge, { ...emptySummary(), files: texts.length })
 }
 
-export const newestFiles = <T extends { name: string }>(entries: readonly T[]): T[] =>
+// Newest by modification time: a file's name holds only its day and a random
+// id, so names alone would order one day's sessions at random.
+export const newestFiles = <T extends { name: string; mtimeMs?: number }>(entries: readonly T[]): T[] =>
   entries
     .filter(entry => entry.name.endsWith('.jsonl'))
-    .sort((a, b) => a.name.localeCompare(b.name))
+    .sort((a, b) => (a.mtimeMs ?? 0) - (b.mtimeMs ?? 0) || a.name.localeCompare(b.name))
     .slice(-FILES_MAX)
 
 const money = (dollars: number): string => `$${(Math.round(dollars * CENTS) / CENTS).toFixed(DECIMALS)}`

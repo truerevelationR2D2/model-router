@@ -196,6 +196,8 @@ export type UsageLine = {
   // This turn began on another model, or on another effort, than the one before.
   switched: boolean
   effortChanged: boolean
+  // Whether the turn before this one ran on a model the router set.
+  prevRouted?: boolean
   input: number
   output: number
   cacheRead: number

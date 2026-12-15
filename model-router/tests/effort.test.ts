@@ -52,7 +52,7 @@ test('a quick turn in a high-effort session is sent at low effort on Haiku', asy
   expect(w.efforts).toEqual(['low'])
 })
 
-test('a code turn keeps the session effort, and the option turns routing off', async ($, on) => {
+test('a code turn keeps the session effort', async ($, on) => {
   const w = world()
   engine(on, w)
   await $.session.start(start)
@@ -63,12 +63,10 @@ test('a code turn keeps the session effort, and the option turns routing off', a
   expect(w.efforts).toEqual(['xhigh'])
 })
 
-test('effort routing off leaves the level as it was', async ($, on) => {
+test('a prompt that asks for deep thought keeps its level', async ($, on) => {
   const w = world()
   engine(on, w)
   await $.session.start(start)
-  // The option arrives through register(on, options); a second plugin load is a test of its own,
-  // so here the router's default is checked against a prompt that asks for deep thought instead.
   await submit($, 'ultrathink: thanks')
   await $.turn.start({ text: 'ultrathink: thanks', turnId: 'T1' } as never)
   await step($, 'T1', 0, 'claude-opus-5-5', 'max')
@@ -199,4 +197,32 @@ test('one-hour cache writes cost twice the input rate, and a warm target cache o
   expect(cacheGuard({ ...big, ttl: '1h', targetCached: 195_000 }).stay).toBe(false)
   // Only 40K of it: still too dear.
   expect(cacheGuard({ ...big, ttl: '1h', targetCached: 40_000 }).stay).toBe(true)
+})
+
+test('the routeEffort option set off leaves every level as it was', { options: { routeEffort: false } }, async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await $.session.start(start)
+  await submit($, 'thanks')
+  await $.turn.start({ text: 'thanks', turnId: 'T1' } as never)
+  await step($, 'T1', 0, 'claude-opus-5-5', 'high')
+  expect(w.seen).toEqual(['haiku'])
+  expect(w.efforts).toEqual(['high'])
+})
+
+test('an undecided turn after a routed one is not logged as an effort change', async ($, on) => {
+  const w = world()
+  engine(on, w)
+  await $.session.start(start)
+  await submit($, REFACTOR)
+  await $.turn.start({ text: REFACTOR, turnId: 'T1' } as never)
+  await step($, 'T1', 0, 'claude-opus-5-5', 'xhigh')
+  await complete($, 'T1', 'claude-opus-5-5')
+  // A task notification: no prompt was routed for it.
+  await $.turn.start({ text: 'task finished', turnId: 'T2' } as never)
+  await step($, 'T2', 0, 'claude-opus-5-5', 'xhigh')
+  await complete($, 'T2', 'claude-opus-5-5')
+  const usage = logLines(w).filter(line => line.kind === 'usage')
+  expect(usage[1]?.effort).toBe('xhigh')
+  expect(usage[1]?.effortChanged).toBe(false)
 })

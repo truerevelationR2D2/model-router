@@ -1,6 +1,6 @@
 {
   "name": "model-router",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "author": {
     "name": "rcarter"
   },
@@ -63,7 +63,7 @@
     "maxTier": {
       "type": "string",
       "title": "Strongest model allowed",
-      "description": "No turn or new subagent runs above this model. none leaves it open; anything below fable keeps Fable off.",
+      "description": "No turn or new subagent runs above this model, except that haiku gives way to sonnet when the conversation is too large for Haiku. none leaves it open; anything below fable keeps Fable off. Agent types whose model the router can't see are left as defined.",
       "options": [
         "none",
         "haiku",
@@ -76,7 +76,7 @@
     "minTier": {
       "type": "string",
       "title": "Weakest model allowed",
-      "description": "No turn or new subagent runs below this model. If it is above the strongest model allowed, the strongest wins.",
+      "description": "No turn or new subagent runs below this model. If it is above the strongest model allowed, the strongest wins. Agent types whose model the router can't see are left as defined.",
       "options": [
         "none",
         "haiku",

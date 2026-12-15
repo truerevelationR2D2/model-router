@@ -191,3 +191,16 @@ test('the plan is read from oauthAccount, and anything odd is unknown', async ()
   expect(parsePlan('{not json').plan).toBe('unknown')
   expect(parsePlan('{}').plan).toBe('unknown')
 })
+
+test('unnumbered and plural ADRs, plural architectures and slash-joined words are found', () => {
+  expect(tierOf('Draft an ADR for the message queue choice')).toBe('critical')
+  expect(tierOf('Draft ADRs for the queue and the cache choices')).toBe('critical')
+  expect(tierOf('Compare two architectures for the alerting service')).toBe('critical')
+  expect(tierOf('Propose an architecture/design for the alerting service')).toBe('critical')
+  expect(tierOf('fix the typo in docs/design/architecture')).toBe('code')
+})
+
+test('a surface word in a design request does not demote it', () => {
+  expect(tierOf('Draft the threat model for the template engine, including injection through log formatting')).toBe('critical')
+  expect(tierOf('Fix the wording of the decision section in ADR-7')).toBe('code')
+})

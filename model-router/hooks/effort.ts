@@ -1,7 +1,7 @@
 // Effort routing, free of `$`: how hard a turn should think, given its tier
 // and the level the session already carries. The router moves the level only
-// where the task clearly calls for it, and never against a person's choice
-// of a lower level.
+// where the task clearly calls for it. The caps never raise a lower level;
+// critical work is the one exception, floored at high whatever was set.
 
 import type { Tier } from './policy'
 
